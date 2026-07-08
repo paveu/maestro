@@ -24,6 +24,7 @@ from app.instances import (
     namespace_for_tenant,
     status_from_cr,
     tenant_label_value,
+    update_instance,
 )
 from app.schemas import (
     CreateInstanceRequest,
@@ -41,16 +42,25 @@ class _FakeClient:
     call arguments. This keeps the service tests entirely cluster-free.
     """
 
-    def __init__(self, *, created: dict | None = None, fetched: dict | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        created: dict | None = None,
+        fetched: dict | None = None,
+        patched: dict | None = None,
+    ) -> None:
         self._created = created if created is not None else {}
         self._fetched = fetched if fetched is not None else {}
+        self._patched = patched if patched is not None else {}
         self.ensured_namespaces: list[str] = []
         self.create_calls: list[tuple[str, dict]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.delete_calls: list[tuple[str, str]] = []
+        self.patch_calls: list[tuple[str, str, dict]] = []
         self.create_exception: Exception | None = None
         self.get_exception: Exception | None = None
         self.delete_exception: Exception | None = None
+        self.patch_exception: Exception | None = None
 
     def ensure_namespace(self, name: str) -> None:
         self.ensured_namespaces.append(name)
@@ -71,6 +81,12 @@ class _FakeClient:
         self.delete_calls.append((namespace, name))
         if self.delete_exception is not None:
             raise self.delete_exception
+
+    def patch_mariadb(self, namespace: str, name: str, body: dict) -> dict:
+        self.patch_calls.append((namespace, name, body))
+        if self.patch_exception is not None:
+            raise self.patch_exception
+        return self._patched
 
 
 # --- namespace_for_tenant / tenant_label_value -------------------------------
@@ -264,6 +280,65 @@ def test_delete_instance_rejects_unsanitizable_tenant_before_cluster_call() -> N
     assert exc_info.value.status_code == 422
     # The invalid tenant is caught before we ever hit the cluster.
     assert client.delete_calls == []
+
+
+# --- update_instance ----------------------------------------------------------
+
+
+def test_update_instance_patches_only_the_set_allowed_field() -> None:
+    """The patch body carries just ``replicas`` and the mapped response comes back."""
+    client = _FakeClient(patched={"status": {"conditions": [{"type": "Ready", "status": "True"}]}})
+    req = UpdateInstanceRequest(spec={"replicas": 3})
+
+    result = update_instance(client, "acme", "db1", req)
+
+    assert client.patch_calls == [("tenant-acme", "db1", {"spec": {"replicas": 3}})]
+    assert result.id == "acme/db1"
+    assert result.namespace == "tenant-acme"
+    assert result.status == InstanceStatus.ready
+
+
+def test_update_instance_rejects_storage_only_patch_before_cluster_call() -> None:
+    """A request that sets only ``storage_size`` is rejected 422, cluster untouched."""
+    client = _FakeClient()
+    req = UpdateInstanceRequest(spec={"storage_size": "2Gi"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_instance(client, "acme", "db1", req)
+    assert exc_info.value.status_code == 422
+    assert client.patch_calls == []
+
+
+def test_update_instance_rejects_empty_spec_before_cluster_call() -> None:
+    """An empty spec asks for no supported change, so it is rejected 422 before patching."""
+    client = _FakeClient()
+    req = UpdateInstanceRequest(spec={})
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_instance(client, "acme", "db1", req)
+    assert exc_info.value.status_code == 422
+    assert client.patch_calls == []
+
+
+def test_update_instance_rejects_unsanitizable_tenant_before_cluster_call() -> None:
+    """An unsanitizable tenant id is rejected 422 before any patch call."""
+    client = _FakeClient()
+    req = UpdateInstanceRequest(spec={"replicas": 2})
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_instance(client, "___", "db1", req)
+    assert exc_info.value.status_code == 422
+    assert client.patch_calls == []
+
+
+def test_update_instance_reflects_patched_cr_status() -> None:
+    """The returned response derives its status live from the patched CR."""
+    client = _FakeClient(patched={"status": {"conditions": [{"type": "Ready", "status": "False"}]}})
+    req = UpdateInstanceRequest(spec={"replicas": 2})
+
+    result = update_instance(client, "acme", "db1", req)
+
+    assert result.status == InstanceStatus.pending
 
 
 # --- list_instances -----------------------------------------------------------

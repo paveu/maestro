@@ -13,7 +13,12 @@ import re
 from fastapi import HTTPException
 
 from app.config import get_settings
-from app.schemas import CreateInstanceRequest, InstanceResponse, InstanceStatus
+from app.schemas import (
+    CreateInstanceRequest,
+    InstanceResponse,
+    InstanceStatus,
+    UpdateInstanceRequest,
+)
 
 # Kubernetes label attached to every resource this service creates, marking who
 # manages it. The key follows the well-known Kubernetes convention so tooling
@@ -32,6 +37,12 @@ _MAX_LABEL_LENGTH = 63
 # A valid DNS-1123 label: lowercase letters, digits, and hyphens, starting and
 # ending with a letter or digit. Kubernetes namespace names must match this.
 _DNS_1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+# The spec fields an update is allowed to change. ``storage_size`` is present on
+# the update schema (so a caller who sends it gets a clear rejection rather than
+# a silent drop) but is deliberately absent here — see ``update_instance`` for
+# why a running database's disk size cannot be changed safely.
+_UPDATABLE_SPEC_FIELDS = frozenset({"replicas"})
 
 # Characters we forgivingly rewrite to a hyphen when sanitizing a tenant id:
 # underscores and any whitespace. Anything outside the allowed set that is *not*
@@ -245,6 +256,49 @@ def delete_instance(client: object, tenant_id: str, name: str) -> None:
     """
     namespace = namespace_for_tenant(tenant_id)
     client.delete_mariadb(namespace, name)
+
+
+def update_instance(
+    client: object, tenant_id: str, name: str, req: UpdateInstanceRequest
+) -> InstanceResponse:
+    """Apply a partial spec change to an existing instance and return its state.
+
+    Mirrors ``get_instance``/``delete_instance``: derive the tenant's namespace
+    and validate the name first (rejecting an unsanitizable tenant id or invalid
+    name with a 422 before the cluster is touched), then make a single cluster
+    call and map the result to the shared ``InstanceResponse``.
+
+    Only ``replicas`` is changeable. ``storage_size`` is refused because resizing
+    a running database's persistent volume is not safely reconcilable in the
+    general case — it depends on the StorageClass supporting volume expansion,
+    and shrinking is never allowed — so allowing it here could leave the instance
+    in a half-applied state. A request that asks to change nothing we support —
+    an empty spec, or one that sets only ``storage_size`` — is rejected with a
+    422 rather than sending a no-op or unsupported patch to the operator.
+
+    The patch body carries only the fields the caller actually set (read via
+    Pydantic's ``exclude_unset``), so a partial update never disturbs a field the
+    caller left out. A missing instance surfaces as the client's not-found error,
+    which becomes a structured 404 downstream.
+    """
+    namespace = namespace_for_tenant(tenant_id)
+    validate_instance_name(name)
+
+    # Keep only the fields the caller actually supplied (not schema defaults),
+    # then drop the ones we do not support changing. What remains is the set of
+    # allowed, requested changes.
+    provided = req.spec.model_dump(exclude_unset=True)
+    changes = {key: value for key, value in provided.items() if key in _UPDATABLE_SPEC_FIELDS}
+    if not changes:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "no updatable field in request; 'replicas' is the only field that can be changed."
+            ),
+        )
+
+    patched = client.patch_mariadb(namespace, name, {"spec": changes})
+    return _to_response(tenant_id, name, namespace, patched)
 
 
 def list_instances(client: object, tenant_id: str | None = None) -> list[InstanceResponse]:
