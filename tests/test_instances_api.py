@@ -184,6 +184,25 @@ def test_create_missing_name_is_422(configured_token: str, fake_client: _FakeCli
     assert fake_client.create_calls == []
 
 
+def test_create_invalid_name_is_422_and_never_calls_client(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A name that isn't a valid Kubernetes resource name yields a clean 422.
+
+    Uppercase and other characters that can't form a DNS-1123 label are rejected
+    locally, before any cluster call, rather than being left for the API server.
+    """
+    response = client.post(
+        "/instances",
+        headers=AUTH_HEADER,
+        json={"name": "Bad_Name", "tenant_id": "acme"},
+    )
+
+    assert response.status_code == 422
+    assert set(response.json()) == {"code", "message"}
+    assert fake_client.create_calls == []
+
+
 def test_create_duplicate_name_surfaces_structured_409(
     configured_token: str, fake_client: _FakeClient
 ) -> None:

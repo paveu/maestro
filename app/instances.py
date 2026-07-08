@@ -104,6 +104,28 @@ def tenant_label_value(tenant_id: str) -> str:
     return sanitized
 
 
+def validate_instance_name(name: str) -> str:
+    """Ensure an instance name is a valid Kubernetes resource name.
+
+    The name becomes the custom resource's ``metadata.name``, which Kubernetes
+    requires to be a DNS-1123 label (lowercase letters, digits, and hyphens,
+    starting and ending alphanumeric, at most 63 characters). Unlike the tenant
+    id we do *not* rewrite the name — it is the caller's chosen identifier — so
+    an invalid name is rejected with a clear 422 rather than left for the API
+    server to reject with an opaque error.
+    """
+    if len(name) > _MAX_LABEL_LENGTH or not _DNS_1123_LABEL.match(name):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"name '{name}' is not a valid instance name; use lowercase "
+                "letters, digits, and hyphens, starting and ending with a "
+                "letter or digit (at most 63 characters)."
+            ),
+        )
+    return name
+
+
 def build_mariadb_body(req: CreateInstanceRequest) -> dict:
     """Build the ``MariaDB`` custom resource the operator will reconcile.
 
@@ -147,7 +169,14 @@ def status_from_cr(cr: dict) -> InstanceStatus:
     - Any condition that signals a failure → ``Error``.
     - Otherwise (the operator is still working) → ``Pending``.
     """
-    conditions = cr.get("status", {}).get("conditions")
+    status = cr.get("status") or {}
+    conditions = status.get("conditions") or []
+    # The operator may publish a malformed shape (a null status, or conditions
+    # that aren't a list of dicts); treat anything we can't read as "not Ready"
+    # rather than crashing, so a bad payload never becomes a 500.
+    conditions = (
+        [c for c in conditions if isinstance(c, dict)] if isinstance(conditions, list) else []
+    )
     if not conditions:
         return InstanceStatus.unknown
 
@@ -185,6 +214,7 @@ def create_instance(client: object, req: CreateInstanceRequest) -> InstanceRespo
     client is passed in rather than constructed here so tests can supply a mock.
     """
     namespace = namespace_for_tenant(req.tenant_id)
+    validate_instance_name(req.name)
     client.ensure_namespace(namespace)
     created = client.create_mariadb(namespace, build_mariadb_body(req))
     return _to_response(req.tenant_id, req.name, namespace, created)

@@ -74,6 +74,9 @@ class MariaDBClient:
         # Handle for core Kubernetes objects — used here to create the per-tenant
         # namespace before a ``MariaDB`` resource is placed inside it.
         self._core_api = client.CoreV1Api()
+        # Upper bound (seconds) on each call to the API server, so a hung server
+        # can't block a request thread forever.
+        self._request_timeout = get_settings().kube_request_timeout_seconds
 
     def ensure_namespace(self, name: str) -> None:
         """Make sure a namespace exists, creating it if it does not.
@@ -88,7 +91,7 @@ class MariaDBClient:
         """
         body = client.V1Namespace(metadata=client.V1ObjectMeta(name=name))
         try:
-            self._core_api.create_namespace(body=body)
+            self._core_api.create_namespace(body=body, _request_timeout=self._request_timeout)
         except ApiException as exc:
             # A 409 means the namespace is already there, which is exactly the
             # state we want — so swallow only that. Anything else is a real
@@ -104,6 +107,7 @@ class MariaDBClient:
             namespace=namespace,
             plural=PLURAL,
             body=body,
+            _request_timeout=self._request_timeout,
         )
 
     def get_mariadb(self, namespace: str, name: str) -> dict:
@@ -114,6 +118,7 @@ class MariaDBClient:
             namespace=namespace,
             plural=PLURAL,
             name=name,
+            _request_timeout=self._request_timeout,
         )
 
     def delete_mariadb(self, namespace: str, name: str) -> None:
@@ -124,4 +129,5 @@ class MariaDBClient:
             namespace=namespace,
             plural=PLURAL,
             name=name,
+            _request_timeout=self._request_timeout,
         )

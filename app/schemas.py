@@ -47,8 +47,9 @@ class InstanceSpec(BaseModel):
     storage_size: str = Field(default="1Gi")
 
     # How many database replicas the operator should run. At least one is
-    # required for the instance to exist at all.
-    replicas: int = Field(default=1, ge=1)
+    # required for the instance to exist at all; the upper bound keeps a single
+    # request from asking the cluster to schedule an unreasonable number.
+    replicas: int = Field(default=1, ge=1, le=5)
 
 
 class CreateInstanceRequest(BaseModel):

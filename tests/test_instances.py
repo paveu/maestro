@@ -152,6 +152,19 @@ def test_status_from_cr_absent_status_is_unknown() -> None:
     assert status_from_cr({"status": {}}) == InstanceStatus.unknown
 
 
+def test_status_from_cr_malformed_shapes_are_unknown() -> None:
+    """A malformed status payload maps to Unknown rather than crashing.
+
+    The operator can emit an explicitly null status, conditions that aren't a
+    list, or entries that aren't dicts. None of these should raise — a bad
+    payload must never surface as a 500.
+    """
+    assert status_from_cr({"status": None}) == InstanceStatus.unknown
+    assert status_from_cr({"status": {"conditions": None}}) == InstanceStatus.unknown
+    assert status_from_cr({"status": {"conditions": "oops"}}) == InstanceStatus.unknown
+    assert status_from_cr({"status": {"conditions": ["not-a-dict"]}}) == InstanceStatus.unknown
+
+
 def test_status_from_cr_ready_false_is_pending() -> None:
     """Conditions present but Ready not yet True maps to Pending, never Ready."""
     cr = {"status": {"conditions": [{"type": "Ready", "status": "False", "reason": "Reconciling"}]}}
@@ -222,7 +235,7 @@ def test_ensure_namespace_swallows_already_exists(monkeypatch: pytest.MonkeyPatc
     calls: list[object] = []
 
     class _FakeCoreApi:
-        def create_namespace(self, body: object) -> None:
+        def create_namespace(self, body: object, **kwargs: object) -> None:
             calls.append(body)
             raise ApiException(status=409, reason="AlreadyExists")
 
@@ -237,7 +250,7 @@ def test_ensure_namespace_propagates_other_errors(monkeypatch: pytest.MonkeyPatc
     """Any non-409 API error propagates so genuine failures aren't hidden."""
 
     class _FakeCoreApi:
-        def create_namespace(self, body: object) -> None:
+        def create_namespace(self, body: object, **kwargs: object) -> None:
             raise ApiException(status=403, reason="Forbidden")
 
     client = _make_client_with_core_api(monkeypatch, _FakeCoreApi())

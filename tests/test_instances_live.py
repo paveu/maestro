@@ -82,7 +82,7 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
     Cleanup runs in a ``finally`` block so the underlying resource is deleted even
     if the poll times out or an assertion fails, mirroring the product's promise
     never to leave orphaned instances behind. The tenant namespace itself is left
-    in place — namespace teardown is out of scope for this slice.
+    in place — the API does not tear tenant namespaces down.
     """
     client = TestClient(app)
     namespace = namespace_for_tenant(_TENANT_ID)
@@ -91,7 +91,7 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
     # mid-test) can leave this instance behind, which would make the create below
     # fail with a 409 Conflict. Delete any leftover first; a 404 just means there
     # was nothing to clean up. We use the low-level client directly here because
-    # this slice ships no delete route yet.
+    # the API exposes no delete route yet.
     k8s = MariaDBClient()
     _delete_ignoring_missing(k8s, namespace, _INSTANCE_NAME)
 

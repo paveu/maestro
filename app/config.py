@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     # Kubernetes namespace even when a tenant id starts with a digit.
     namespace_prefix: str = "tenant-"
 
+    # Bound (in seconds) on any single outbound call to the Kubernetes API
+    # server. Without this a hung API server would block the request thread
+    # indefinitely; since the routes run on a bounded thread pool, enough hung
+    # calls would exhaust it and wedge the whole service.
+    kube_request_timeout_seconds: float = 10.0
+
     # Optional kubeconfig overrides for local development. When unset, the
     # Kubernetes client falls back to its own defaults (~/.kube/config).
     kubeconfig: str | None = None
