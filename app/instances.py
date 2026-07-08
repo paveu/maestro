@@ -99,7 +99,7 @@ def tenant_label_value(tenant_id: str) -> str:
     rejected with the same 422 as namespace derivation.
     """
     sanitized = _sanitize_tenant(tenant_id)
-    if not sanitized or len(sanitized) > _MAX_LABEL_LENGTH:
+    if not sanitized or len(sanitized) > _MAX_LABEL_LENGTH or not _DNS_1123_LABEL.match(sanitized):
         raise _reject_tenant(tenant_id)
     return sanitized
 

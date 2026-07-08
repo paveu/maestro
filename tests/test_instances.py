@@ -316,12 +316,13 @@ def test_list_instances_sorts_by_tenant_then_name() -> None:
     ]
 
 
-def test_list_instances_rejects_unsanitizable_tenant_filter() -> None:
+@pytest.mark.parametrize("bad_tenant", ["___", "a,b", "a=b"])
+def test_list_instances_rejects_unsanitizable_tenant_filter(bad_tenant: str) -> None:
     """An unsanitizable tenant filter is rejected with a 422 before any list call."""
     client = _FakeListClient([])
 
     with pytest.raises(HTTPException) as exc_info:
-        list_instances(client, tenant_id="___")
+        list_instances(client, tenant_id=bad_tenant)
     assert exc_info.value.status_code == 422
     # The invalid filter is caught before we ever hit the cluster.
     assert client.selectors == []
