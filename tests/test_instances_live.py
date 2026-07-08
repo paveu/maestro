@@ -183,9 +183,12 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
         )
         assert patch_response.status_code == 200, patch_response.text
 
-        # The patched resource read straight from the cluster must carry the value
-        # we sent — confirming the merge-patch was genuinely applied to the live
-        # custom resource, not just echoed back in the response body.
+        # The patched resource read straight from the cluster must carry the
+        # value we sent on its live spec (not just echoed back in the response
+        # body). Because a standalone instance already runs one replica, this
+        # value matches the default — so the check confirms the plain-dict body
+        # was accepted as a merge-patch and landed on the live custom resource,
+        # rather than proving the replica count changed (it cannot, here).
         patched_cr = k8s.get_mariadb(namespace, _INSTANCE_NAME)
         assert (patched_cr.get("spec") or {}).get("replicas") == _PATCHED_REPLICAS, (
             f"patched instance '{_INSTANCE_NAME}' does not carry the sent replica "

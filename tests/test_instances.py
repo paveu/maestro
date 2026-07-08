@@ -309,6 +309,17 @@ def test_update_instance_rejects_storage_only_patch_before_cluster_call() -> Non
     assert client.patch_calls == []
 
 
+def test_update_instance_rejects_storage_with_replicas_before_cluster_call() -> None:
+    """Sending ``storage_size`` alongside ``replicas`` is rejected, not silently dropped."""
+    client = _FakeClient()
+    req = UpdateInstanceRequest(spec={"replicas": 3, "storage_size": "10Gi"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_instance(client, "acme", "db1", req)
+    assert exc_info.value.status_code == 422
+    assert client.patch_calls == []
+
+
 def test_update_instance_rejects_empty_spec_before_cluster_call() -> None:
     """An empty spec asks for no supported change, so it is rejected 422 before patching."""
     client = _FakeClient()

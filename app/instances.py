@@ -284,10 +284,24 @@ def update_instance(
     namespace = namespace_for_tenant(tenant_id)
     validate_instance_name(name)
 
-    # Keep only the fields the caller actually supplied (not schema defaults),
-    # then drop the ones we do not support changing. What remains is the set of
-    # allowed, requested changes.
+    # A caller may only change fields we explicitly support. If they sent a
+    # field we know about but do not allow changing (e.g. storage_size), reject
+    # it outright rather than silently ignoring it — the caller should learn
+    # their request was not honoured, not assume a resize happened. This holds
+    # even when the request also sets an allowed field like replicas.
     provided = req.spec.model_dump(exclude_unset=True)
+    unsupported = set(provided) - _UPDATABLE_SPEC_FIELDS
+    if unsupported:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"cannot change {', '.join(sorted(unsupported))}; "
+                "'replicas' is the only field that can be changed."
+            ),
+        )
+
+    # Keep only the fields the caller actually supplied (not schema defaults).
+    # What remains is the set of allowed, requested changes.
     changes = {key: value for key, value in provided.items() if key in _UPDATABLE_SPEC_FIELDS}
     if not changes:
         raise HTTPException(
