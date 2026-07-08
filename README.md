@@ -4,7 +4,7 @@ A small, authorized, audited HTTP API that provisions **MariaDB database instanc
 
 The API accepts a *desired state* (name, minimal spec, tenant) and materializes a real, reconciling `MariaDB` Custom Resource in the cluster. It reports each instance's status as the **live truth of the cluster's reconciliation** — never a stored guess. That "declarative wish → real reconciled resource" gap is the whole point; this is not empty CRUD over a database table.
 
-> **Status: in development / portfolio exercise.** This repository documents the design and the local-only setup. The application code is scaffolded in a separate step — sections marked _(planned)_ describe the intended shape, not yet-working commands.
+> **Status: implemented / portfolio exercise.** The full instance CRUD, Bearer-token auth, live status reporting, per-tenant namespaces, and structured errors are built and tested (unit, API, and a live round-trip against a real cluster). This project runs entirely on a local Kubernetes cluster — there is no cloud deploy.
 
 ---
 
@@ -15,12 +15,12 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 | Method | Route | Purpose |
 |---|---|---|
 | `POST` | `/instances` | Create a MariaDB instance from a name + minimal spec + `tenant_id`; provisions a `MariaDB` CR in the tenant's namespace. |
-| `GET` | `/instances/{id}` | Read a single instance's status, read **live** from operator/cluster reconciliation. |
+| `GET` | `/instances/{tenant_id}/{name}` | Read a single instance's status, read **live** from operator/cluster reconciliation. |
 | `GET` | `/instances` | List instances (live from the cluster), optionally filtered by `tenant_id`. |
 | `PATCH` | `/instances/{tenant_id}/{name}` | Update an instance's spec (currently its replica count); applied as a merge-patch to the `MariaDB` CR. |
-| `DELETE` | `/instances/{id}` | Remove the CR and its associated cluster resources. |
+| `DELETE` | `/instances/{tenant_id}/{name}` | Remove the CR and its associated cluster resources. |
 
-**The core loop that proves it works:** `POST /instances` → the operator reconciles → repeated `GET /instances/{id}` shows the status transition **Pending → Ready** as real Pods/StatefulSets/Services appear in the cluster → `DELETE` makes them disappear.
+**The core loop that proves it works:** `POST /instances` → the operator reconciles → repeated `GET /instances/{tenant_id}/{name}` shows the status transition **Pending → Ready** as real Pods/StatefulSets/Services appear in the cluster → `DELETE` makes them disappear.
 
 ### Design guarantees
 
@@ -82,7 +82,7 @@ Verify the operator is running:
 kubectl get pods -n mariadb-operator
 ```
 
-### 3. Run the API _(planned)_
+### 3. Run the API
 
 ```bash
 uv sync
@@ -91,7 +91,7 @@ uv run uvicorn app.main:app --reload
 
 The API reads your local kubeconfig (`~/.kube/config`) to talk to the cluster. Interactive OpenAPI docs will be available at `http://localhost:8000/docs`.
 
-### 4. Try the core flow _(planned)_
+### 4. Try the core flow
 
 ```bash
 # Create an instance
@@ -101,13 +101,13 @@ curl -X POST http://localhost:8000/instances \
   -d '{"name": "demo", "tenant_id": "acme", "spec": {"storage": "1Gi"}}'
 
 # Watch it reconcile Pending -> Ready
-curl http://localhost:8000/instances/<id> -H "Authorization: Bearer <token>"
+curl http://localhost:8000/instances/acme/demo -H "Authorization: Bearer <token>"
 
 # See the real cluster resources appear
 kubectl get mariadb -A
 
 # Tear it down
-curl -X DELETE http://localhost:8000/instances/<id> -H "Authorization: Bearer <token>"
+curl -X DELETE http://localhost:8000/instances/acme/demo -H "Authorization: Bearer <token>"
 ```
 
 ---
@@ -117,8 +117,8 @@ curl -X DELETE http://localhost:8000/instances/<id> -H "Authorization: Bearer <t
 CI runs on GitHub Actions: **tests + lint on every pull request** (no deploy step — this is a local-only project). A green check signals a tested codebase without anything shipping live.
 
 ```bash
-uv run pytest        # tests (planned)
-uv run ruff check .  # lint (planned)
+uv run pytest        # tests
+uv run ruff check .  # lint
 ```
 
 ---
@@ -126,6 +126,15 @@ uv run ruff check .  # lint (planned)
 ## Project layout
 
 ```
-app/     # FastAPI application (planned)
-tests/   # Test suite (planned)
+app/
+  main.py           # FastAPI app + exception handlers
+  auth.py           # Static Bearer-token dependency
+  config.py         # Settings (token, kubeconfig)
+  schemas.py        # Pydantic request/response contracts
+  errors.py         # Structured error contract
+  k8s.py            # Kubernetes client wrapper (MariaDB CR CRUD)
+  instances.py      # Service layer (create/get/list/update/delete)
+  routes/
+    instances.py    # The five instance routes
+tests/              # Unit, API, and live round-trip tests
 ```
