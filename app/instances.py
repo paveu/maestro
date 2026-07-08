@@ -233,6 +233,20 @@ def get_instance(client: object, tenant_id: str, name: str) -> InstanceResponse:
     return _to_response(tenant_id, name, namespace, cr)
 
 
+def delete_instance(client: object, tenant_id: str, name: str) -> None:
+    """Delete a single instance, letting Kubernetes reclaim what it owns.
+
+    Derives the tenant's namespace (rejecting an unsanitizable tenant id with a
+    422 before the cluster is touched) and asks the operator to remove the named
+    ``MariaDB`` resource. The operator plus Kubernetes garbage collection then
+    reclaim the underlying pods, volumes, and secrets. A missing instance is not
+    handled here — the client's not-found error flows out to become a structured
+    404. There is nothing to return once the resource is gone.
+    """
+    namespace = namespace_for_tenant(tenant_id)
+    client.delete_mariadb(namespace, name)
+
+
 def list_instances(client: object, tenant_id: str | None = None) -> list[InstanceResponse]:
     """List instances live from the cluster, optionally filtered to one tenant.
 

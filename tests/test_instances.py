@@ -17,6 +17,7 @@ from app.instances import (
     TENANT_LABEL,
     build_mariadb_body,
     create_instance,
+    delete_instance,
     get_instance,
     list_instances,
     namespace_for_tenant,
@@ -40,8 +41,10 @@ class _FakeClient:
         self.ensured_namespaces: list[str] = []
         self.create_calls: list[tuple[str, dict]] = []
         self.get_calls: list[tuple[str, str]] = []
+        self.delete_calls: list[tuple[str, str]] = []
         self.create_exception: Exception | None = None
         self.get_exception: Exception | None = None
+        self.delete_exception: Exception | None = None
 
     def ensure_namespace(self, name: str) -> None:
         self.ensured_namespaces.append(name)
@@ -57,6 +60,11 @@ class _FakeClient:
         if self.get_exception is not None:
             raise self.get_exception
         return self._fetched
+
+    def delete_mariadb(self, namespace: str, name: str) -> None:
+        self.delete_calls.append((namespace, name))
+        if self.delete_exception is not None:
+            raise self.delete_exception
 
 
 # --- namespace_for_tenant / tenant_label_value -------------------------------
@@ -226,6 +234,30 @@ def test_get_instance_reads_and_maps_status() -> None:
     assert result.id == "acme/db1"
     assert result.namespace == "tenant-acme"
     assert result.status == InstanceStatus.pending
+
+
+# --- delete_instance ----------------------------------------------------------
+
+
+def test_delete_instance_calls_client_with_derived_namespace() -> None:
+    """Delete derives the namespace and asks the client to remove that name."""
+    client = _FakeClient()
+
+    result = delete_instance(client, "acme", "db1")
+
+    assert client.delete_calls == [("tenant-acme", "db1")]
+    assert result is None
+
+
+def test_delete_instance_rejects_unsanitizable_tenant_before_cluster_call() -> None:
+    """An unsanitizable tenant id is rejected with a 422 before any delete call."""
+    client = _FakeClient()
+
+    with pytest.raises(HTTPException) as exc_info:
+        delete_instance(client, "___", "db1")
+    assert exc_info.value.status_code == 422
+    # The invalid tenant is caught before we ever hit the cluster.
+    assert client.delete_calls == []
 
 
 # --- list_instances -----------------------------------------------------------
