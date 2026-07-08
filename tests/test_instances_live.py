@@ -4,7 +4,9 @@ This test exercises the full user-facing loop against a *real* local cluster
 with the MariaDB Operator installed — but through the HTTP API, not the raw
 Kubernetes client. It sends ``POST /instances`` to provision an instance, polls
 ``GET /instances/{tenant_id}/{name}`` until the operator reports it ``Ready``,
-then deletes the underlying resource so nothing is left behind.
+then sends ``DELETE /instances/{tenant_id}/{name}`` and polls the same GET until
+it returns 404 — proving the operator actually reclaimed the resource rather than
+leaving it orphaned behind a stuck finalizer.
 
 This is the one place the condition-to-status mapping is checked against what the
 real operator actually emits: the cluster-free tests assert the mapping against
@@ -71,7 +73,7 @@ def configured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 def test_provision_and_observe_ready_through_the_api(configured_token: str) -> None:
-    """Create an instance via the API, poll it to Ready, then clean it up.
+    """Create an instance via the API, poll it to Ready, then delete it via the API.
 
     Drives the real user loop: ``POST /instances`` provisions the instance, then
     repeated ``GET /instances/{tenant}/{name}`` reads its status live from the
@@ -79,10 +81,15 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
     state first — the operator cannot truthfully report Ready before the database
     Pods are actually up, so seeing Ready immediately would mean a false Ready.
 
-    Cleanup runs in a ``finally`` block so the underlying resource is deleted even
-    if the poll times out or an assertion fails, mirroring the product's promise
-    never to leave orphaned instances behind. The tenant namespace itself is left
-    in place — the API does not tear tenant namespaces down.
+    Once Ready, ``DELETE /instances/{tenant}/{name}`` removes the instance and the
+    test polls GET until it returns 404, proving the operator genuinely reclaimed
+    the resource rather than leaving it orphaned behind a stuck finalizer.
+
+    A ``finally`` block still runs a low-level cleanup as a safety net, so the
+    underlying resource is deleted even if the poll times out or an assertion fails
+    before the API delete runs — mirroring the product's promise never to leave
+    orphaned instances behind. The tenant namespace itself is left in place — the
+    API does not tear tenant namespaces down.
     """
     client = TestClient(app)
     namespace = namespace_for_tenant(_TENANT_ID)
@@ -90,8 +97,9 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
     # A previous run that was killed hard (for example, the machine rebooted
     # mid-test) can leave this instance behind, which would make the create below
     # fail with a 409 Conflict. Delete any leftover first; a 404 just means there
-    # was nothing to clean up. We use the low-level client directly here because
-    # the API exposes no delete route yet.
+    # was nothing to clean up. We use the low-level client directly here (rather
+    # than the DELETE route) so this pre-test scrub does not depend on the very
+    # endpoint the test is about to exercise.
     k8s = MariaDBClient()
     _delete_ignoring_missing(k8s, namespace, _INSTANCE_NAME)
 
@@ -145,6 +153,36 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
         assert saw_non_ready, (
             "instance reported Ready on the very first read — a real reconciliation "
             "must pass through a non-Ready state first, so this looks like a false Ready"
+        )
+
+        # Delete the instance through the API — the endpoint under test — and
+        # expect 204 No Content, meaning the operator accepted the delete.
+        delete_response = client.delete(
+            f"/instances/{_TENANT_ID}/{_INSTANCE_NAME}",
+            headers=_AUTH_HEADER,
+        )
+        assert delete_response.status_code == 204, delete_response.text
+
+        # Accepting the delete is not the same as completing it: the operator runs
+        # finalizers and Kubernetes garbage-collects the dependents asynchronously.
+        # Poll GET until it 404s to prove the resource was genuinely reclaimed and
+        # not left orphaned behind a stuck finalizer.
+        reclaimed = False
+        deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            get_response = client.get(
+                f"/instances/{_TENANT_ID}/{_INSTANCE_NAME}",
+                headers=_AUTH_HEADER,
+            )
+            if get_response.status_code == 404:
+                reclaimed = True
+                break
+            time.sleep(_POLL_INTERVAL_SECONDS)
+
+        assert reclaimed, (
+            f"instance '{_INSTANCE_NAME}' was not reclaimed (GET still not 404) "
+            f"within {_READY_TIMEOUT_SECONDS}s of the API delete — the CR may be "
+            "orphaned behind a stuck finalizer"
         )
     finally:
         # Always attempt cleanup so no instance is orphaned, even if the poll timed
