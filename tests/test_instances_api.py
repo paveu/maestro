@@ -51,18 +51,22 @@ class _FakeClient:
         created: dict | None = None,
         fetched: dict | None = None,
         listed: list[dict] | None = None,
+        patched: dict | None = None,
     ) -> None:
         self._created = created if created is not None else PENDING_CR
         self._fetched = fetched if fetched is not None else PENDING_CR
         self._listed = listed if listed is not None else []
+        self._patched = patched if patched is not None else PENDING_CR
         self.ensured_namespaces: list[str] = []
         self.create_calls: list[tuple[str, dict]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_selectors: list[str] = []
         self.delete_calls: list[tuple[str, str]] = []
+        self.patch_calls: list[tuple[str, str, dict]] = []
         self.create_exception: Exception | None = None
         self.get_exception: Exception | None = None
         self.delete_exception: Exception | None = None
+        self.patch_exception: Exception | None = None
 
     def ensure_namespace(self, name: str) -> None:
         self.ensured_namespaces.append(name)
@@ -87,6 +91,12 @@ class _FakeClient:
         self.delete_calls.append((namespace, name))
         if self.delete_exception is not None:
             raise self.delete_exception
+
+    def patch_mariadb(self, namespace: str, name: str, body: dict) -> dict:
+        self.patch_calls.append((namespace, name, body))
+        if self.patch_exception is not None:
+            raise self.patch_exception
+        return self._patched
 
 
 @pytest.fixture
@@ -494,3 +504,98 @@ def test_delete_without_token_is_rejected_with_structured_401(fake_client: _Fake
     assert response.headers["WWW-Authenticate"] == "Bearer"
     assert response.json()["code"] == "unauthorized"
     assert fake_client.delete_calls == []
+
+
+# --- PATCH /instances/{tenant_id}/{name} -------------------------------------
+
+
+def test_update_returns_200_with_updated_instance(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A valid replicas patch returns 200 and sends the minimal merge-patch body.
+
+    The recorded patch call must go to the derived tenant namespace with the
+    requested name, carrying only the field the caller set — ``{"spec":
+    {"replicas": N}}`` — and the response maps the status from the patched
+    resource.
+    """
+    response = client.patch(
+        "/instances/acme/db1",
+        headers=AUTH_HEADER,
+        json={"spec": {"replicas": 3}},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": "acme/db1",
+        "tenant_id": "acme",
+        "name": "db1",
+        "namespace": "tenant-acme",
+        "status": "Pending",
+    }
+    assert fake_client.patch_calls == [("tenant-acme", "db1", {"spec": {"replicas": 3}})]
+
+
+def test_update_missing_instance_surfaces_structured_404(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A patch against a non-existent instance surfaces as a structured 404."""
+    fake_client.patch_exception = ApiException(status=404, reason="NotFound")
+
+    response = client.patch(
+        "/instances/acme/missing",
+        headers=AUTH_HEADER,
+        json={"spec": {"replicas": 2}},
+    )
+
+    assert response.status_code == 404
+    assert set(response.json()) == {"code", "message"}
+    assert response.json()["code"] == "not_found"
+
+
+def test_update_storage_only_is_422_and_never_calls_client(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A body that sets only ``storage_size`` is rejected 422 before any patch.
+
+    Storage resize is not supported, so a request that asks for nothing else is a
+    no-op we refuse — caught before the cluster is touched.
+    """
+    response = client.patch(
+        "/instances/acme/db1",
+        headers=AUTH_HEADER,
+        json={"spec": {"storage_size": "2Gi"}},
+    )
+
+    assert response.status_code == 422
+    assert set(response.json()) == {"code", "message"}
+    assert fake_client.patch_calls == []
+
+
+def test_update_empty_spec_is_422_and_never_calls_client(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """An empty spec asks for no supported change, so it is rejected 422 without a call."""
+    response = client.patch(
+        "/instances/acme/db1",
+        headers=AUTH_HEADER,
+        json={"spec": {}},
+    )
+
+    assert response.status_code == 422
+    assert set(response.json()) == {"code", "message"}
+    assert fake_client.patch_calls == []
+
+
+def test_update_without_token_is_rejected_with_structured_401(fake_client: _FakeClient) -> None:
+    """A patch with no token is rejected with the structured 401 body + header.
+
+    The client is never touched: the gate rejects the request before the handler
+    runs, so no cluster call happens for an unauthenticated caller.
+    """
+    response = client.patch("/instances/acme/db1", json={"spec": {"replicas": 2}})
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert response.json()["code"] == "unauthorized"
+    assert fake_client.patch_calls == []

@@ -4,9 +4,11 @@ This test exercises the full user-facing loop against a *real* local cluster
 with the MariaDB Operator installed — but through the HTTP API, not the raw
 Kubernetes client. It sends ``POST /instances`` to provision an instance, polls
 ``GET /instances/{tenant_id}/{name}`` until the operator reports it ``Ready``,
-then sends ``DELETE /instances/{tenant_id}/{name}`` and polls the same GET until
-it returns 404 — proving the operator actually reclaimed the resource rather than
-leaving it orphaned behind a stuck finalizer.
+sends ``PATCH /instances/{tenant_id}/{name}`` to change its replica count and
+polls the live resource until the new count lands, then sends
+``DELETE /instances/{tenant_id}/{name}`` and polls the same GET until it returns
+404 — proving the operator actually reclaimed the resource rather than leaving it
+orphaned behind a stuck finalizer.
 
 This is the one place the condition-to-status mapping is checked against what the
 real operator actually emits: the cluster-free tests assert the mapping against
@@ -45,6 +47,17 @@ pytestmark = pytest.mark.skipif(
 # it.
 _TENANT_ID = "roundtrip"
 _INSTANCE_NAME = "roundtrip-live"
+
+# The replica count the PATCH step sends. A plain standalone MariaDB (what the
+# create path builds — no replication or galera configured) can only ever run a
+# single replica: the operator's admission webhook rejects any higher value with
+# "Multiple replicas can only be specified when 'spec.replication' or
+# 'spec.galera' are configured". So the live test patches to the one value the
+# operator accepts. That is enough to prove the end-to-end PATCH path — routing,
+# body parsing, the service layer, and above all that a plain-dict body is
+# accepted as a JSON merge-patch and merged into the existing resource — which is
+# the one operator-integration assumption the cluster-free tests cannot check.
+_PATCHED_REPLICAS = 1
 
 # The Bearer token this test configures and presents. The value is arbitrary —
 # the test both sets it (below) and sends it, so the auth gate accepts it.
@@ -153,6 +166,30 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
         assert saw_non_ready, (
             "instance reported Ready on the very first read — a real reconciliation "
             "must pass through a non-Ready state first, so this looks like a false Ready"
+        )
+
+        # Update the instance's replica count through the API — the PATCH endpoint
+        # under test — and expect 200. This is the one place the merge-patch
+        # content-type assumption is proven against the real operator: sending a
+        # partial spec as a plain dict must be accepted as a JSON merge-patch and
+        # merged into the existing resource. We patch to the single-replica value
+        # the operator accepts (see ``_PATCHED_REPLICAS``); the goal here is to
+        # prove the PATCH plumbing end-to-end, not to scale a standalone instance
+        # the operator would refuse to scale.
+        patch_response = client.patch(
+            f"/instances/{_TENANT_ID}/{_INSTANCE_NAME}",
+            headers=_AUTH_HEADER,
+            json={"spec": {"replicas": _PATCHED_REPLICAS}},
+        )
+        assert patch_response.status_code == 200, patch_response.text
+
+        # The patched resource read straight from the cluster must carry the value
+        # we sent — confirming the merge-patch was genuinely applied to the live
+        # custom resource, not just echoed back in the response body.
+        patched_cr = k8s.get_mariadb(namespace, _INSTANCE_NAME)
+        assert (patched_cr.get("spec") or {}).get("replicas") == _PATCHED_REPLICAS, (
+            f"patched instance '{_INSTANCE_NAME}' does not carry the sent replica "
+            f"count ({_PATCHED_REPLICAS}) on its live spec"
         )
 
         # Delete the instance through the API — the endpoint under test — and

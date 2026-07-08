@@ -1,6 +1,6 @@
 """HTTP routes for provisioning and observing MariaDB instances.
 
-Four endpoints live here, all behind the Bearer token gate:
+Five endpoints live here, all behind the Bearer token gate:
 
 - ``POST /instances`` creates a new instance for a tenant and returns its
   initial representation.
@@ -8,6 +8,9 @@ Four endpoints live here, all behind the Bearer token gate:
   to a single tenant.
 - ``GET /instances/{tenant_id}/{name}`` reads a single instance's current state
   live from the cluster.
+- ``PATCH /instances/{tenant_id}/{name}`` applies a partial spec change to a
+  single instance (currently only its replica count) and returns its updated
+  representation.
 - ``DELETE /instances/{tenant_id}/{name}`` deletes a single instance, returning
   204 No Content on success.
 
@@ -21,9 +24,20 @@ from fastapi import APIRouter, Depends, status
 
 from app.auth import require_token
 from app.errors import ERROR_RESPONSES
-from app.instances import create_instance, delete_instance, get_instance, list_instances
+from app.instances import (
+    create_instance,
+    delete_instance,
+    get_instance,
+    list_instances,
+    update_instance,
+)
 from app.k8s import MariaDBClient
-from app.schemas import CreateInstanceRequest, InstanceListResponse, InstanceResponse
+from app.schemas import (
+    CreateInstanceRequest,
+    InstanceListResponse,
+    InstanceResponse,
+    UpdateInstanceRequest,
+)
 
 
 def get_client() -> MariaDBClient:
@@ -96,6 +110,25 @@ def read(
     never stale. A tenant/name that does not exist surfaces as a structured 404.
     """
     return get_instance(client, tenant_id, name)
+
+
+@router.patch("/{tenant_id}/{name}")
+def update(
+    tenant_id: str,
+    name: str,
+    request: UpdateInstanceRequest,
+    client: MariaDBClient = Depends(get_client),
+) -> InstanceResponse:
+    """Apply a partial spec change to a single instance, returning its new state.
+
+    The caller sends only the fields they want changed. Currently the sole
+    changeable field is the replica count; a request that asks to change nothing
+    we support — an empty spec, or one that only sets ``storage_size`` — surfaces
+    as a structured 422, as does a tenant id that can't form a valid namespace. A
+    tenant/name that does not exist surfaces as a structured 404. On success the
+    response carries the instance's status read live from the patched resource.
+    """
+    return update_instance(client, tenant_id, name, request)
 
 
 @router.delete("/{tenant_id}/{name}", status_code=status.HTTP_204_NO_CONTENT)

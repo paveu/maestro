@@ -17,7 +17,7 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 | `POST` | `/instances` | Create a MariaDB instance from a name + minimal spec + `tenant_id`; provisions a `MariaDB` CR in the tenant's namespace. |
 | `GET` | `/instances/{id}` | Read a single instance's status, read **live** from operator/cluster reconciliation. |
 | `GET` | `/instances` | List instances (live from the cluster), optionally filtered by `tenant_id`. |
-| `PATCH` / `PUT` | `/instances/{id}` | Update an instance's spec. _(nice-to-have, outside the core flow)_ |
+| `PATCH` | `/instances/{tenant_id}/{name}` | Update an instance's spec (currently its replica count); applied as a merge-patch to the `MariaDB` CR. |
 | `DELETE` | `/instances/{id}` | Remove the CR and its associated cluster resources. |
 
 **The core loop that proves it works:** `POST /instances` → the operator reconciles → repeated `GET /instances/{id}` shows the status transition **Pending → Ready** as real Pods/StatefulSets/Services appear in the cluster → `DELETE` makes them disappear.
