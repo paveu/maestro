@@ -80,9 +80,14 @@ def error_check(status: int = 500) -> None:
     This mimics the Kubernetes client raising ``ApiException`` with an upstream
     status, letting the error handler reshape it into the structured body. The
     ``reason`` and ``body`` here stand in for the internal detail a real error
-    would carry — the handler must not leak them to the caller.
+    would carry — the handler must not leak them to the caller. A real error's
+    ``.body`` is the raw JSON the Kubernetes API server returned, which is set
+    on the exception object after it is constructed rather than via the
+    constructor, so we set it the same way here.
     """
-    raise ApiException(
+    error = ApiException(
         status=status,
         reason="Synthetic operator error for the error-mapping probe.",
     )
+    error.body = '{"kind":"Status","message":"raw Kubernetes API server detail"}'
+    raise error

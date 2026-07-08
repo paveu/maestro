@@ -21,11 +21,12 @@ The four handlers here are wired onto the app by :func:`register_exception_handl
 
 import logging
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from kubernetes.client.rest import ApiException
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -131,12 +132,14 @@ async def handle_http_exception(request: object, exc: HTTPException) -> JSONResp
     """Reshape any ``HTTPException`` into the structured error body.
 
     This catches both the exceptions our own code raises (such as the auth 401)
-    and the ones FastAPI raises internally (such as a 401 for a missing or
-    malformed ``Authorization`` header, raised inside the security scheme before
-    our code runs). The exception's own status code is kept, its ``detail``
-    becomes the message, and — importantly — any headers on the exception are
-    copied through. The auth 401 carries ``WWW-Authenticate: Bearer``, which is
-    part of the 401 HTTP contract and would silently be lost otherwise.
+    and the ones the framework raises internally — a 401 for a missing or
+    malformed ``Authorization`` header (raised inside the security scheme before
+    our code runs), a 404 for an unknown path, or a 405 for a wrong method
+    (raised by the router). The exception's own status code is kept, its
+    ``detail`` becomes the message, and — importantly — any headers on the
+    exception are copied through. The auth 401 carries ``WWW-Authenticate:
+    Bearer``, which is part of the 401 HTTP contract and would silently be lost
+    otherwise.
     """
     return error_response(
         status_code=exc.status_code,
@@ -182,10 +185,13 @@ async def handle_unexpected_error(request: object, exc: Exception) -> JSONRespon
 def register_exception_handlers(app: FastAPI) -> None:
     """Wire all four error handlers onto the FastAPI app.
 
-    Registering against ``fastapi.HTTPException`` (which subclasses Starlette's)
-    means framework-internal HTTP errors are reshaped too, not just the ones our
-    code raises. The bare ``Exception`` registration is the catch-all that
-    guarantees every unhandled error still returns the structured body.
+    The HTTP-error handler is registered against Starlette's ``HTTPException``,
+    the base class the router itself raises for unknown paths (404) and wrong
+    methods (405). Because FastAPI's own ``HTTPException`` subclasses it, the
+    same registration also reshapes the errors our code and the security scheme
+    raise — so every HTTP error, framework-internal or app-raised, comes back in
+    the structured shape. The bare ``Exception`` registration is the catch-all
+    that guarantees every remaining unhandled error still returns that shape.
     """
     app.add_exception_handler(RequestValidationError, handle_validation_error)
     app.add_exception_handler(HTTPException, handle_http_exception)

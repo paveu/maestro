@@ -34,6 +34,11 @@ client = TestClient(app, raise_server_exceptions=False)
 
 CONFIGURED_TOKEN = "s3cret-token"
 
+# A fragment of the raw error detail the probe route attaches to its synthetic
+# Kubernetes error's ``.body`` — the kind of internal detail a real API-server
+# error carries. It must never appear in any caller-facing response.
+OPERATOR_BODY_MARKER = "raw Kubernetes API server detail"
+
 
 @pytest.fixture
 def configured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
@@ -106,16 +111,19 @@ def test_operator_passthrough_status_is_preserved(status: int) -> None:
     """Caller-meaningful upstream statuses are surfaced unchanged.
 
     A 404 or 409 from the Kubernetes API server tells the caller "not found" or
-    "conflict" — safe to pass through — while the raw upstream reason text is
-    kept out of the body.
+    "conflict" — safe to pass through — while the raw upstream detail is kept
+    out of the body.
     """
     response = client.get("/error-check", params={"status": status})
 
     assert response.status_code == status
     payload = response.json()
     _assert_is_error_body(payload)
-    # The synthetic error's reason text must not leak into the caller's body.
+    # Neither the synthetic error's reason text nor its raw ``.body`` (the kind
+    # of detail a real API-server error carries) may leak into any part of the
+    # caller's response.
     assert "Synthetic operator error" not in payload["message"]
+    assert OPERATOR_BODY_MARKER not in response.text
 
 
 @pytest.mark.parametrize("status", [500, 503, 418])
@@ -133,6 +141,7 @@ def test_operator_unsafe_status_collapses_to_502(status: int) -> None:
     _assert_is_error_body(payload)
     assert payload["code"] == "upstream_error"
     assert "Synthetic operator error" not in payload["message"]
+    assert OPERATOR_BODY_MARKER not in response.text
 
 
 def test_catch_all_returns_generic_500_without_leaking_exception_text() -> None:
