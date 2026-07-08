@@ -86,3 +86,16 @@ class InstanceResponse(BaseModel):
     name: str
     namespace: str
     status: InstanceStatus
+
+
+class InstanceListResponse(BaseModel):
+    """What the API returns when listing instances.
+
+    This is a simple envelope object wrapping the list of instances under an
+    ``instances`` key, rather than returning a bare JSON array. Wrapping it this
+    way leaves room to add sibling fields later (for example a total count or
+    pagination cursor) without changing the response from an array to an object,
+    which would break existing callers.
+    """
+
+    instances: list[InstanceResponse]

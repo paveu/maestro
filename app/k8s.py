@@ -110,6 +110,28 @@ class MariaDBClient:
             _request_timeout=self._request_timeout,
         )
 
+    def list_mariadb(self, label_selector: str) -> list[dict]:
+        """List ``MariaDB`` resources across all namespaces, filtered by labels.
+
+        ``label_selector`` is a Kubernetes label selector string (for example
+        ``"app.kubernetes.io/managed-by=maestro"``). Only resources whose labels
+        match are returned, so the API server does the filtering for us rather
+        than us pulling everything and filtering in Python.
+
+        Returns the list of matching resources (each a plain dict). When the API
+        server reports no matches it still returns a well-formed response with an
+        empty ``items`` list, so we default to ``[]`` if that key is somehow
+        absent.
+        """
+        response = self._api.list_cluster_custom_object(
+            group=GROUP,
+            version=VERSION,
+            plural=PLURAL,
+            label_selector=label_selector,
+            _request_timeout=self._request_timeout,
+        )
+        return response.get("items", [])
+
     def get_mariadb(self, namespace: str, name: str) -> dict:
         """Fetch the current state of a named ``MariaDB`` resource."""
         return self._api.get_namespaced_custom_object(
