@@ -10,6 +10,9 @@ test sets the ``MARIADB_API_TOKEN`` environment variable and clears that cache
 so the gate sees the value the test intends.
 """
 
+import asyncio
+from collections.abc import Iterator
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -22,7 +25,7 @@ CONFIGURED_TOKEN = "s3cret-token"
 
 
 @pytest.fixture
-def configured_token(monkeypatch: pytest.MonkeyPatch) -> str:
+def configured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     """Configure a known Bearer token for the duration of one test.
 
     Sets the environment variable the settings read from, then clears the
@@ -36,7 +39,7 @@ def configured_token(monkeypatch: pytest.MonkeyPatch) -> str:
 
 
 @pytest.fixture
-def unconfigured_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def unconfigured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Ensure no Bearer token is configured for the duration of one test."""
     monkeypatch.delenv("MARIADB_API_TOKEN", raising=False)
     get_settings.cache_clear()
@@ -109,3 +112,40 @@ def test_unconfigured_token_fails_closed(unconfigured_token: None) -> None:
     )
 
     assert response.status_code == 401
+
+
+def test_non_ascii_token_is_rejected_cleanly(configured_token: str) -> None:
+    """A token with non-ASCII bytes is rejected with 401, not a 500 crash.
+
+    HTTP headers are decoded as latin-1, so a client can put non-ASCII
+    characters in the Authorization header. The token comparison must handle
+    those without raising, returning a clean 401 like any other wrong token.
+
+    ``TestClient`` refuses to send non-ASCII header values (it enforces ASCII on
+    the client side), so this drives the app directly through its ASGI interface
+    with the raw header bytes a real server would deliver.
+    """
+    messages: list[dict] = []
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict) -> None:
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/auth-check",
+        "query_string": b"",
+        # 0xe9 is "é" in latin-1 — a valid header byte that is not ASCII.
+        "headers": [(b"authorization", b"Bearer caf\xe9")],
+        "server": ("testserver", 80),
+        "scheme": "http",
+        "client": ("testclient", 12345),
+    }
+
+    asyncio.run(app(scope, receive, send))
+
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    assert start["status"] == 401

@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     kubeconfig: str | None = None
     kube_context: str | None = None
 
-    # Placeholder for a static Bearer token. Not yet used to gate any route.
+    # Static Bearer token used to gate protected routes. When unset, the auth
+    # gate fails closed and rejects every request to a protected route.
     token: str | None = None
 
 

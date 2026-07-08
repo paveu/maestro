@@ -55,7 +55,15 @@ def require_token(
     if not configured_token:
         raise _unauthorized("Authentication is not configured.")
 
-    if not secrets.compare_digest(credentials.credentials, configured_token):
+    # Compare on UTF-8 bytes rather than strings. ``secrets.compare_digest``
+    # refuses str arguments that contain non-ASCII characters (it raises
+    # TypeError), and an HTTP header can carry such characters, so comparing
+    # the raw strings would turn a bad token into a 500 instead of a clean 401.
+    # Encoding both sides sidesteps that while keeping the comparison
+    # constant-time.
+    presented = credentials.credentials.encode("utf-8")
+    expected = configured_token.encode("utf-8")
+    if not secrets.compare_digest(presented, expected):
         raise _unauthorized("Invalid authentication token.")
 
     return credentials.credentials
