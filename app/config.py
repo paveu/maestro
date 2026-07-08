@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     # Fixed target namespace for the operator round-trip.
     namespace: str = "mariadb-scaffold"
 
+    # Prefix applied to every per-tenant namespace name. Each tenant's MariaDB
+    # instances live in their own namespace named ``<prefix><sanitized-tenant>``
+    # (for example ``tenant-acme``). The prefix guards against colliding with
+    # system namespaces and ensures the derived name is always a valid
+    # Kubernetes namespace even when a tenant id starts with a digit.
+    namespace_prefix: str = "tenant-"
+
     # Optional kubeconfig overrides for local development. When unset, the
     # Kubernetes client falls back to its own defaults (~/.kube/config).
     kubeconfig: str | None = None

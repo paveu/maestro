@@ -1,0 +1,214 @@
+"""Instance domain logic: turning requests into resources and back again.
+
+This module owns everything that sits between the HTTP layer and the raw
+Kubernetes client: deriving a tenant's namespace and labels, building the custom
+resource the operator understands, reading the operator's reported conditions
+back into a simple status, and orchestrating the create/read flows. Keeping this
+logic here — away from both FastAPI and the Kubernetes client details — lets it
+be unit-tested without a running cluster.
+"""
+
+import re
+
+from fastapi import HTTPException
+
+from app.config import get_settings
+from app.schemas import CreateInstanceRequest, InstanceResponse, InstanceStatus
+
+# Kubernetes label attached to every resource this service creates, marking who
+# manages it. The key follows the well-known Kubernetes convention so tooling
+# that understands standard labels recognizes it.
+MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
+MANAGED_BY_VALUE = "maestro"
+
+# Label recording which tenant owns a resource. A later listing feature selects
+# on this label to show a tenant only their own instances, so it is stamped on
+# every instance from the start.
+TENANT_LABEL = "maestro/tenant"
+
+# The longest a Kubernetes namespace name (a DNS-1123 label) may be.
+_MAX_LABEL_LENGTH = 63
+
+# A valid DNS-1123 label: lowercase letters, digits, and hyphens, starting and
+# ending with a letter or digit. Kubernetes namespace names must match this.
+_DNS_1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+# Characters we forgivingly rewrite to a hyphen when sanitizing a tenant id:
+# underscores and any whitespace. Anything outside the allowed set that is *not*
+# one of these is treated as un-sanitizable, so two genuinely different tenant
+# ids can never be silently mangled into the same namespace.
+_REWRITE_TO_HYPHEN = re.compile(r"[\s_]+")
+
+
+def _sanitize_tenant(tenant_id: str) -> str:
+    """Turn a raw tenant id into a safe DNS-1123 label fragment.
+
+    Kubernetes namespace names and label values are restrictive, so we normalize
+    a caller-supplied tenant id into that shape: lowercase it, rewrite
+    underscores and whitespace to hyphens, and trim hyphens from the ends. We do
+    *not* strip or drop other punctuation — doing so could quietly turn two
+    different tenant ids into the same name — so anything that still contains a
+    disallowed character afterwards is rejected by the caller.
+
+    Returns the sanitized fragment, which may be empty if nothing usable
+    remained; the caller decides how to handle that.
+    """
+    lowered = tenant_id.strip().lower()
+    hyphenated = _REWRITE_TO_HYPHEN.sub("-", lowered)
+    # Trim leading/trailing hyphens: a DNS label must start and end with a
+    # letter or digit.
+    return hyphenated.strip("-")
+
+
+def _reject_tenant(tenant_id: str) -> HTTPException:
+    """Build the 422 error raised when a tenant id can't form a valid name."""
+    return HTTPException(
+        status_code=422,
+        detail=(
+            f"tenant_id '{tenant_id}' cannot be turned into a valid namespace name; "
+            "use letters, digits, hyphens, underscores, or spaces."
+        ),
+    )
+
+
+def namespace_for_tenant(tenant_id: str) -> str:
+    """Derive the Kubernetes namespace a tenant's instances live in.
+
+    The name is ``<prefix><sanitized-tenant-id>`` — for example ``tenant-acme``.
+    The prefix (from settings) keeps tenant namespaces clear of system
+    namespaces and guarantees a valid leading character. If the tenant id cannot
+    be sanitized into a valid namespace name — it is empty, or contains
+    characters we refuse to silently drop — this raises a 422 error rather than
+    inventing a name, so two different tenant ids can never collide.
+    """
+    sanitized = _sanitize_tenant(tenant_id)
+    if not sanitized:
+        raise _reject_tenant(tenant_id)
+
+    namespace = f"{get_settings().namespace_prefix}{sanitized}"
+    if len(namespace) > _MAX_LABEL_LENGTH or not _DNS_1123_LABEL.match(namespace):
+        raise _reject_tenant(tenant_id)
+    return namespace
+
+
+def tenant_label_value(tenant_id: str) -> str:
+    """Derive the value stamped in the tenant-ownership label.
+
+    Uses the same sanitization as the namespace so the label and the namespace
+    agree on what "this tenant" means. A tenant id that can't be sanitized is
+    rejected with the same 422 as namespace derivation.
+    """
+    sanitized = _sanitize_tenant(tenant_id)
+    if not sanitized or len(sanitized) > _MAX_LABEL_LENGTH:
+        raise _reject_tenant(tenant_id)
+    return sanitized
+
+
+def build_mariadb_body(req: CreateInstanceRequest) -> dict:
+    """Build the ``MariaDB`` custom resource the operator will reconcile.
+
+    The shape mirrors what the operator expects: a single replica by default
+    backed by a persistent volume of the requested size. ``rootEmptyPassword``
+    leaves the database credential-free — acceptable only for the development and
+    test environments this service targets, never production. The tenant and
+    managed-by labels are stamped on so the resource can be attributed later.
+    """
+    return {
+        "apiVersion": "k8s.mariadb.com/v1alpha1",
+        "kind": "MariaDB",
+        "metadata": {
+            "name": req.name,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_VALUE,
+                TENANT_LABEL: tenant_label_value(req.tenant_id),
+            },
+        },
+        "spec": {
+            "rootEmptyPassword": True,
+            "replicas": req.spec.replicas,
+            "storage": {"size": req.spec.storage_size},
+        },
+    }
+
+
+def status_from_cr(cr: dict) -> InstanceStatus:
+    """Read the operator's reported conditions into our simple status.
+
+    The operator publishes reconciliation progress in ``status.conditions``: a
+    list of entries, each with a ``type`` (such as ``Ready``), a ``status`` of
+    ``"True"``/``"False"``/``"Unknown"``, and often a ``reason`` explaining why.
+
+    The mapping is deliberately conservative about ``Ready`` — we only ever
+    report it when the operator explicitly says ``Ready`` is ``"True"``, so a
+    caller can trust it:
+
+    - No status yet, or no conditions to read → ``Unknown``.
+    - A ``Ready`` condition with status ``"True"`` → ``Ready``.
+    - Any condition that signals a failure → ``Error``.
+    - Otherwise (the operator is still working) → ``Pending``.
+    """
+    conditions = cr.get("status", {}).get("conditions")
+    if not conditions:
+        return InstanceStatus.unknown
+
+    for condition in conditions:
+        if condition.get("type") == "Ready" and condition.get("status") == "True":
+            return InstanceStatus.ready
+
+    if any(_condition_signals_failure(condition) for condition in conditions):
+        return InstanceStatus.error
+
+    # Conditions exist but none reports Ready or a failure: the operator is still
+    # reconciling the instance toward Ready.
+    return InstanceStatus.pending
+
+
+def _condition_signals_failure(condition: dict) -> bool:
+    """Return whether a single condition looks like a reported failure.
+
+    The operator names failure states in a condition's ``type`` or ``reason``
+    (for example a reason containing "Failed"). We match those keywords rather
+    than guessing from the absence of ``Ready``, so a merely-still-starting
+    instance is reported as ``Pending``, not ``Error``.
+    """
+    text = f"{condition.get('type', '')} {condition.get('reason', '')}".lower()
+    return "failed" in text or "error" in text
+
+
+def create_instance(client: object, req: CreateInstanceRequest) -> InstanceResponse:
+    """Provision a new instance: ensure the namespace, then create the resource.
+
+    The tenant's namespace is created if it does not already exist, then the
+    ``MariaDB`` custom resource is created inside it. If an instance with the
+    same name already exists in that namespace the operator rejects the create
+    with a conflict, which flows out unchanged to become a structured 409. The
+    client is passed in rather than constructed here so tests can supply a mock.
+    """
+    namespace = namespace_for_tenant(req.tenant_id)
+    client.ensure_namespace(namespace)
+    created = client.create_mariadb(namespace, build_mariadb_body(req))
+    return _to_response(req.tenant_id, req.name, namespace, created)
+
+
+def get_instance(client: object, tenant_id: str, name: str) -> InstanceResponse:
+    """Read a single instance's current state live from the cluster.
+
+    Every read goes straight to the cluster — there is no cached copy — so the
+    reported status always reflects what the operator currently sees. A missing
+    instance surfaces as the client's not-found error, which becomes a structured
+    404 downstream.
+    """
+    namespace = namespace_for_tenant(tenant_id)
+    cr = client.get_mariadb(namespace, name)
+    return _to_response(tenant_id, name, namespace, cr)
+
+
+def _to_response(tenant_id: str, name: str, namespace: str, cr: dict) -> InstanceResponse:
+    """Assemble the caller-facing representation of an instance."""
+    return InstanceResponse(
+        id=f"{tenant_id}/{name}",
+        tenant_id=tenant_id,
+        name=name,
+        namespace=namespace,
+        status=status_from_cr(cr),
+    )

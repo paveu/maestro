@@ -1,0 +1,262 @@
+"""Unit tests for the instance domain and service layer.
+
+These need no cluster — they exercise the pure logic (namespace/label
+derivation, resource building, condition-to-status mapping) and the create/read
+orchestration against a mock client. They always run in continuous integration,
+so the core rules — above all "never report a false Ready" — are proven on every
+change.
+"""
+
+import pytest
+from fastapi import HTTPException
+from kubernetes.client.rest import ApiException
+
+from app.instances import (
+    MANAGED_BY_LABEL,
+    MANAGED_BY_VALUE,
+    TENANT_LABEL,
+    build_mariadb_body,
+    create_instance,
+    get_instance,
+    namespace_for_tenant,
+    status_from_cr,
+    tenant_label_value,
+)
+from app.schemas import CreateInstanceRequest, InstanceSpec, InstanceStatus
+
+
+class _FakeClient:
+    """A stand-in for ``MariaDBClient`` recording calls and returning canned data.
+
+    Tests configure ``created``/``fetched`` (the resources the operator would
+    return) and optionally an exception to raise, then assert on the recorded
+    call arguments. This keeps the service tests entirely cluster-free.
+    """
+
+    def __init__(self, *, created: dict | None = None, fetched: dict | None = None) -> None:
+        self._created = created if created is not None else {}
+        self._fetched = fetched if fetched is not None else {}
+        self.ensured_namespaces: list[str] = []
+        self.create_calls: list[tuple[str, dict]] = []
+        self.get_calls: list[tuple[str, str]] = []
+        self.create_exception: Exception | None = None
+        self.get_exception: Exception | None = None
+
+    def ensure_namespace(self, name: str) -> None:
+        self.ensured_namespaces.append(name)
+
+    def create_mariadb(self, namespace: str, body: dict) -> dict:
+        self.create_calls.append((namespace, body))
+        if self.create_exception is not None:
+            raise self.create_exception
+        return self._created
+
+    def get_mariadb(self, namespace: str, name: str) -> dict:
+        self.get_calls.append((namespace, name))
+        if self.get_exception is not None:
+            raise self.get_exception
+        return self._fetched
+
+
+# --- namespace_for_tenant / tenant_label_value -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("acme", "tenant-acme"),
+        ("ACME", "tenant-acme"),
+        ("acme_corp", "tenant-acme-corp"),
+        ("acme corp", "tenant-acme-corp"),
+        ("  Acme  ", "tenant-acme"),
+    ],
+)
+def test_namespace_for_tenant_sanitizes_legibly(raw: str, expected: str) -> None:
+    """Uppercase, underscores, and spaces normalize to a readable ``tenant-`` name."""
+    assert namespace_for_tenant(raw) == expected
+
+
+def test_namespace_for_tenant_is_deterministic() -> None:
+    """The same tenant id always maps to the same namespace (no hashing/randomness)."""
+    assert namespace_for_tenant("acme") == namespace_for_tenant("acme")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",  # empty
+        "   ",  # whitespace only
+        "___",  # collapses to nothing usable
+        "acme!",  # disallowed punctuation we refuse to silently drop
+        "a.b",  # dots are not allowed in a DNS label
+    ],
+)
+def test_namespace_for_tenant_rejects_unusable_ids(raw: str) -> None:
+    """An id that can't form a valid namespace name is rejected with a 422."""
+    with pytest.raises(HTTPException) as exc_info:
+        namespace_for_tenant(raw)
+    assert exc_info.value.status_code == 422
+
+
+def test_namespace_for_tenant_enforces_length_cap() -> None:
+    """A tenant id long enough to overflow the DNS label limit is rejected."""
+    with pytest.raises(HTTPException) as exc_info:
+        namespace_for_tenant("a" * 64)
+    assert exc_info.value.status_code == 422
+
+
+def test_tenant_label_value_matches_sanitization() -> None:
+    """The label value uses the same sanitized fragment as the namespace."""
+    assert tenant_label_value("Acme_Corp") == "acme-corp"
+
+
+# --- build_mariadb_body ------------------------------------------------------
+
+
+def test_build_mariadb_body_shape_and_labels() -> None:
+    """The built resource carries the name, both labels, and the spec fields."""
+    req = CreateInstanceRequest(
+        name="db1",
+        tenant_id="acme",
+        spec=InstanceSpec(storage_size="5Gi", replicas=3),
+    )
+
+    body = build_mariadb_body(req)
+
+    assert body["apiVersion"] == "k8s.mariadb.com/v1alpha1"
+    assert body["kind"] == "MariaDB"
+    assert body["metadata"]["name"] == "db1"
+    assert body["metadata"]["labels"][MANAGED_BY_LABEL] == MANAGED_BY_VALUE
+    assert body["metadata"]["labels"][TENANT_LABEL] == "acme"
+    assert body["spec"]["replicas"] == 3
+    assert body["spec"]["storage"]["size"] == "5Gi"
+    assert body["spec"]["rootEmptyPassword"] is True
+
+
+def test_build_mariadb_body_applies_spec_defaults() -> None:
+    """An omitted spec yields the default single replica and 1Gi of storage."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+
+    body = build_mariadb_body(req)
+
+    assert body["spec"]["replicas"] == 1
+    assert body["spec"]["storage"]["size"] == "1Gi"
+
+
+# --- status_from_cr (the "never a false Ready" guard) ------------------------
+
+
+def test_status_from_cr_absent_status_is_unknown() -> None:
+    """A resource with no status block maps to Unknown, never Ready."""
+    assert status_from_cr({}) == InstanceStatus.unknown
+    assert status_from_cr({"status": {}}) == InstanceStatus.unknown
+
+
+def test_status_from_cr_ready_false_is_pending() -> None:
+    """Conditions present but Ready not yet True maps to Pending, never Ready."""
+    cr = {"status": {"conditions": [{"type": "Ready", "status": "False", "reason": "Reconciling"}]}}
+    assert status_from_cr(cr) == InstanceStatus.pending
+
+
+def test_status_from_cr_ready_true_is_ready() -> None:
+    """An explicit Ready=True condition is the only path to Ready."""
+    cr = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+    assert status_from_cr(cr) == InstanceStatus.ready
+
+
+def test_status_from_cr_failure_condition_is_error() -> None:
+    """A condition signalling a failure maps to Error."""
+    cr = {"status": {"conditions": [{"type": "Ready", "status": "False", "reason": "Failed"}]}}
+    assert status_from_cr(cr) == InstanceStatus.error
+
+
+# --- create_instance / get_instance orchestration ----------------------------
+
+
+def test_create_instance_ensures_namespace_then_creates() -> None:
+    """Create derives the namespace, ensures it, then creates the built body."""
+    client = _FakeClient(created={"status": {"conditions": [{"type": "Ready", "status": "True"}]}})
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+
+    result = create_instance(client, req)
+
+    assert client.ensured_namespaces == ["tenant-acme"]
+    ((namespace, body),) = client.create_calls
+    assert namespace == "tenant-acme"
+    assert body["metadata"]["name"] == "db1"
+    assert result.id == "acme/db1"
+    assert result.tenant_id == "acme"
+    assert result.name == "db1"
+    assert result.namespace == "tenant-acme"
+    assert result.status == InstanceStatus.ready
+
+
+def test_create_instance_propagates_conflict() -> None:
+    """A duplicate-name conflict from the operator flows out unchanged (→ 409)."""
+    client = _FakeClient()
+    client.create_exception = ApiException(status=409, reason="AlreadyExists")
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+
+    with pytest.raises(ApiException) as exc_info:
+        create_instance(client, req)
+    assert exc_info.value.status == 409
+
+
+def test_get_instance_reads_and_maps_status() -> None:
+    """Get reads by derived namespace/name and maps the live status."""
+    client = _FakeClient(fetched={"status": {"conditions": [{"type": "Ready", "status": "False"}]}})
+
+    result = get_instance(client, "acme", "db1")
+
+    assert client.get_calls == [("tenant-acme", "db1")]
+    assert result.id == "acme/db1"
+    assert result.namespace == "tenant-acme"
+    assert result.status == InstanceStatus.pending
+
+
+# --- ensure_namespace client primitive ---------------------------------------
+
+
+def test_ensure_namespace_swallows_already_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 409 (namespace already exists) is treated as success — no error raised."""
+    calls: list[object] = []
+
+    class _FakeCoreApi:
+        def create_namespace(self, body: object) -> None:
+            calls.append(body)
+            raise ApiException(status=409, reason="AlreadyExists")
+
+    client = _make_client_with_core_api(monkeypatch, _FakeCoreApi())
+
+    # Must not raise: an existing namespace is exactly the desired end state.
+    client.ensure_namespace("tenant-acme")
+    assert len(calls) == 1
+
+
+def test_ensure_namespace_propagates_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any non-409 API error propagates so genuine failures aren't hidden."""
+
+    class _FakeCoreApi:
+        def create_namespace(self, body: object) -> None:
+            raise ApiException(status=403, reason="Forbidden")
+
+    client = _make_client_with_core_api(monkeypatch, _FakeCoreApi())
+
+    with pytest.raises(ApiException) as exc_info:
+        client.ensure_namespace("tenant-acme")
+    assert exc_info.value.status == 403
+
+
+def _make_client_with_core_api(monkeypatch: pytest.MonkeyPatch, core_api: object):
+    """Build a ``MariaDBClient`` without touching a cluster, with a fake core API.
+
+    The real constructor loads cluster config and builds live API handles, so we
+    stub the config load and the two API classes it instantiates. The returned
+    client's ``ensure_namespace`` then drives the supplied fake core API.
+    """
+    from app import k8s
+
+    monkeypatch.setattr(k8s, "load_cluster_config", lambda: None)
+    monkeypatch.setattr(k8s.client, "CustomObjectsApi", lambda: object())
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: core_api)
+    return k8s.MariaDBClient()

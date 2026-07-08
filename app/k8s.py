@@ -7,6 +7,7 @@ reading, and deleting the operator's ``MariaDB`` custom resources.
 """
 
 from kubernetes import client, config
+from kubernetes.client.rest import ApiException
 from kubernetes.config.config_exception import ConfigException
 
 from app.config import get_settings
@@ -68,7 +69,32 @@ class MariaDBClient:
 
     def __init__(self) -> None:
         load_cluster_config()
+        # Handle for the operator's custom resources (the ``MariaDB`` kind).
         self._api = client.CustomObjectsApi()
+        # Handle for core Kubernetes objects — used here to create the per-tenant
+        # namespace before a ``MariaDB`` resource is placed inside it.
+        self._core_api = client.CoreV1Api()
+
+    def ensure_namespace(self, name: str) -> None:
+        """Make sure a namespace exists, creating it if it does not.
+
+        Each tenant's instances live in their own namespace. Before creating a
+        ``MariaDB`` resource we call this to guarantee the target namespace is
+        present. It is safe to call repeatedly: if the namespace already exists
+        the Kubernetes API answers with a 409 Conflict, which we treat as
+        success (the namespace we wanted is there). Every other error — a
+        permission problem, the cluster being unreachable — is left to propagate
+        so the application's error handling can turn it into a proper response.
+        """
+        body = client.V1Namespace(metadata=client.V1ObjectMeta(name=name))
+        try:
+            self._core_api.create_namespace(body=body)
+        except ApiException as exc:
+            # A 409 means the namespace is already there, which is exactly the
+            # state we want — so swallow only that. Anything else is a real
+            # failure and must not be hidden.
+            if exc.status != 409:
+                raise
 
     def create_mariadb(self, namespace: str, body: dict) -> dict:
         """Create a ``MariaDB`` resource from ``body`` in the given namespace."""
