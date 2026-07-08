@@ -15,7 +15,22 @@ dependencies = [
 dev = [
     "httpx>=0.28.1",
     "pytest>=9.1.1",
+    "ruff>=0.15.20",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+# Match the Python version the project targets so ruff applies the right
+# syntax rules and modernization suggestions.
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+# A pragmatic default rule set:
+#   E/W  - pycodestyle errors and warnings (style/formatting problems)
+#   F    - pyflakes (unused imports, undefined names, and similar bugs)
+#   I    - isort (keep imports sorted and grouped)
+#   UP   - pyupgrade (suggest modern Python syntax)
+select = ["E", "W", "F", "I", "UP"]

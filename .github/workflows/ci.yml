@@ -1,0 +1,37 @@
+# Continuous integration for pull requests.
+#
+# This project runs entirely on a developer's machine (there is no cloud
+# deploy). CI therefore only lints and tests the code — a green check means
+# "the code is tested", not "something shipped".
+#
+# The GitHub Actions runner has no Kubernetes cluster, so the live-cluster
+# round-trip test skips itself automatically (its skip guard detects there is
+# no reachable cluster/operator). The rest of the suite still runs, so the job
+# stays green here while the real seam is proven locally against a cluster.
+name: CI
+
+# Run on pull requests only — no push/deploy trigger, matching the local-only
+# nature of the project.
+on:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Install uv (Python package manager) and enable caching
+        uses: astral-sh/setup-uv@v8
+        with:
+          enable-cache: true
+
+      - name: Install the project's dependencies
+        run: uv sync
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Run the test suite
+        run: uv run pytest
