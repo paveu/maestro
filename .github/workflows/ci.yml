@@ -34,4 +34,7 @@ jobs:
         run: uv run ruff check .
 
       - name: Run the test suite
-        run: uv run pytest
+        # -rs prints a summary of skipped tests with their reasons, so the log
+        # makes it explicit that the live round-trip skipped (no cluster on the
+        # runner) rather than silently vanishing.
+        run: uv run pytest -rs
