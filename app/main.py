@@ -1,6 +1,6 @@
 """FastAPI application entrypoint.
 
-The real entrypoint per AGENTS.md — run with ``uv run uvicorn app.main:app --reload``.
+Run with ``uv run uvicorn app.main:app --reload``.
 """
 
 from fastapi import FastAPI
@@ -16,7 +16,7 @@ app = FastAPI(
 def healthz() -> dict[str, str]:
     """Liveness probe.
 
-    Reports that the app process is up. Phase 2 enriches this payload with a
+    Reports that the app process is up. The payload will later carry a
     cluster-reachability indicator derived from the Kubernetes client wrapper.
     """
     return {"status": "ok"}

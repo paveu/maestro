@@ -14,8 +14,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="MARIADB_API_")
 
-    # Fixed target namespace for F-01's round-trip. S-01 replaces this with
-    # per-tenant namespace logic (FR-008).
+    # Fixed target namespace for the operator round-trip.
     namespace: str = "mariadb-scaffold"
 
     # Optional kubeconfig overrides for local development. When unset, the
@@ -23,8 +22,7 @@ class Settings(BaseSettings):
     kubeconfig: str | None = None
     kube_context: str | None = None
 
-    # Placeholder reserved for F-02 (static-bearer-auth). Unused in F-01 — no
-    # route is gated here.
+    # Placeholder for a static Bearer token. Not yet used to gate any route.
     token: str | None = None
 
 
