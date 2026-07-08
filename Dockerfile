@@ -32,5 +32,6 @@ COPY --from=builder /app/app /app/app
 ENV PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
 
-EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Unique host port to avoid clashing with anything already on 8000.
+EXPOSE 18800
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18800"]
