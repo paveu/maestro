@@ -11,10 +11,10 @@ instead of failing, so the rest of the suite can still go green.
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
 
-# The MariaDB Operator's custom resource lives under this API group and version.
-# We look these up on the cluster to confirm the operator is installed.
-_GROUP = "k8s.mariadb.com"
-_VERSION = "v1alpha1"
+# Reuse the operator's API group, version, and resource name from the app's
+# client wrapper, so the availability check here can never drift from what the
+# app actually talks to (a single source of truth for these strings).
+from app.k8s import GROUP, PLURAL, VERSION
 
 
 def operator_available() -> bool:
@@ -41,9 +41,9 @@ def operator_available() -> bool:
         # Listing the API group's resources both proves the cluster is reachable
         # and tells us whether the operator's "mariadbs" resource is registered.
         resources = client.CustomObjectsApi().get_api_resources(
-            group=_GROUP,
-            version=_VERSION,
+            group=GROUP,
+            version=VERSION,
         )
-        return any(r.name == "mariadbs" for r in resources.resources)
+        return any(r.name == PLURAL for r in resources.resources)
     except Exception:
         return False

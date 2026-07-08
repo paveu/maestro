@@ -1,0 +1,13 @@
+# Keep the Docker build context small and avoid baking local-only files into
+# build layers. The builder does `COPY . /app`, so anything not needed to run
+# the app (version control, CI config, tests, caches, local virtualenvs, docs)
+# is excluded here.
+.git
+.github
+tests
+__pycache__
+*.pyc
+.venv
+.ruff_cache
+.pytest_cache
+*.md

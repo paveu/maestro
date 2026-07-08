@@ -31,5 +31,6 @@ services:
       MARIADB_API_NAMESPACE: "mariadb-scaffold"
     volumes:
       # Read-only kubeconfig + client certs so the k8s client can load config.
-      # Container runs as root, so the target is /root/.kube.
-      - "${HOME}/.kube:/root/.kube:ro"
+      # The container runs as the non-root "app" user (see Dockerfile), so the
+      # target is that user's home rather than /root.
+      - "${HOME}/.kube:/home/app/.kube:ro"

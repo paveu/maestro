@@ -1,7 +1,8 @@
 """Application configuration.
 
-Centralizes config reading so downstream slices don't re-invent it. Fields are
-env-overridable with the ``MARIADB_API_`` prefix (e.g. ``MARIADB_API_NAMESPACE``).
+Centralizes config reading so other parts of the app don't re-read the
+environment themselves. Fields are env-overridable with the ``MARIADB_API_``
+prefix (e.g. ``MARIADB_API_NAMESPACE``).
 """
 
 from functools import lru_cache

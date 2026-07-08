@@ -67,9 +67,7 @@ def _is_ready(resource: dict) -> bool:
     is up once an entry of type ``Ready`` has status ``"True"``.
     """
     conditions = resource.get("status", {}).get("conditions", [])
-    return any(
-        c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
-    )
+    return any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
 
 
 def test_mariadb_roundtrip() -> None:
@@ -83,9 +81,19 @@ def test_mariadb_roundtrip() -> None:
     namespace = settings.namespace
     k8s = MariaDBClient()
 
-    k8s.create_mariadb(namespace, _mariadb_body(_INSTANCE_NAME))
+    # A previous run that was killed hard (for example, the machine rebooted
+    # mid-test) can leave this instance behind. Delete any leftover first so the
+    # create below does not fail with a 409 Conflict; a 404 just means there was
+    # nothing to clean up.
+    try:
+        k8s.delete_mariadb(namespace, _INSTANCE_NAME)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
 
     try:
+        k8s.create_mariadb(namespace, _mariadb_body(_INSTANCE_NAME))
+
         deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
         ready = False
         while time.monotonic() < deadline:
@@ -96,8 +104,7 @@ def test_mariadb_roundtrip() -> None:
             time.sleep(_POLL_INTERVAL_SECONDS)
 
         assert ready, (
-            f"MariaDB '{_INSTANCE_NAME}' did not reach Ready within "
-            f"{_READY_TIMEOUT_SECONDS}s"
+            f"MariaDB '{_INSTANCE_NAME}' did not reach Ready within {_READY_TIMEOUT_SECONDS}s"
         )
     finally:
         # Always attempt cleanup. Ignore a "not found" error, which just means

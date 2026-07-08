@@ -26,11 +26,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---- Runtime stage: only the venv + app source, no build tooling ----
 FROM python:3.14-slim
 
+# Run as a non-root user rather than root. This is a local-only image, but
+# running as root is a footgun if this Dockerfile is ever copied somewhere less
+# local, so we set a least-privilege default here. UID 1000 matches the typical
+# first human user on a Linux host, so the read-only kubeconfig mounted in from
+# the host stays readable inside the container.
+RUN useradd --create-home --uid 1000 app
+
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/app /app/app
 
 ENV PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
+USER app
 
 # Unique host port to avoid clashing with anything already on 8000.
 EXPOSE 18800
