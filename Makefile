@@ -6,10 +6,10 @@
 # The cluster has its own lifecycle on purpose — start/stop never touch it.
 
 # Local Kubernetes cluster settings.
-# CLUSTER_NAME is the kind cluster; APP_NAMESPACE is where the app provisions
-# MariaDB instances (must match MARIADB_API_NAMESPACE / the settings default).
+# CLUSTER_NAME is the kind cluster; OPERATOR_NS is where the MariaDB Operator
+# runs. The app creates each tenant's namespace on demand (named
+# ``tenant-<tenant-id>``), so there is no fixed application namespace to define.
 CLUSTER_NAME  := mariadb-api
-APP_NAMESPACE := mariadb-scaffold
 OPERATOR_NS   := mariadb-operator
 
 COMPOSE := docker compose -f docker-compose.local.yml
@@ -64,8 +64,6 @@ cluster-up: ## Create the kind cluster + install the MariaDB Operator (idempoten
 	else \
 		kind create cluster --name "$(CLUSTER_NAME)"; \
 	fi
-	@echo "Ensuring application namespace '$(APP_NAMESPACE)' exists..."
-	kubectl create namespace "$(APP_NAMESPACE)" --dry-run=client -o yaml | kubectl apply -f -
 	helm repo add mariadb-operator https://helm.mariadb.com/mariadb-operator --force-update
 	helm repo update
 	@echo "Installing/upgrading the MariaDB Operator CRDs (must precede the operator)..."

@@ -26,9 +26,6 @@ services:
     network_mode: host
     # Override the image CMD's port so we land on the unique host port 18800.
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18800"]
-    environment:
-      # Fixed target namespace for the operator round-trip (app/config.py default).
-      MARIADB_API_NAMESPACE: "mariadb-scaffold"
     volumes:
       # Read-only kubeconfig + client certs so the k8s client can load config.
       # The container runs as the non-root "app" user (see Dockerfile), so the

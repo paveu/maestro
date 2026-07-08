@@ -1,0 +1,158 @@
+"""Live-cluster end-to-end test: the proof the whole API drives a real operator.
+
+This test exercises the full user-facing loop against a *real* local cluster
+with the MariaDB Operator installed — but through the HTTP API, not the raw
+Kubernetes client. It sends ``POST /instances`` to provision an instance, polls
+``GET /instances/{tenant_id}/{name}`` until the operator reports it ``Ready``,
+then deletes the underlying resource so nothing is left behind.
+
+This is the one place the condition-to-status mapping is checked against what the
+real operator actually emits: the cluster-free tests assert the mapping against
+hand-written fixtures, but only here do we prove those fixtures match reality.
+
+When no cluster with the operator is reachable (for example, in continuous
+integration, where there is no cluster), the whole module skips rather than
+fails, via the ``pytestmark`` guard below. Once a cluster *and* operator are
+present, a failure to reach ``Ready`` is a real failure — the guard only skips
+the "can't run at all" case, never a broken seam.
+"""
+
+import time
+from collections.abc import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+from kubernetes.client.rest import ApiException
+
+from app.config import get_settings
+from app.instances import namespace_for_tenant
+from app.k8s import MariaDBClient
+from app.main import app
+from tests.conftest import operator_available
+
+# Skip the entire module unless we can actually exercise the seam: a reachable
+# cluster with the operator's custom resource installed. This keeps the suite
+# green where there is no cluster, without ever masking a genuine failure.
+pytestmark = pytest.mark.skipif(
+    not operator_available(),
+    reason="no reachable cluster with MariaDB Operator; skipping live round-trip",
+)
+
+# Identity of the throwaway instance this test creates and deletes. The tenant id
+# derives the namespace (``tenant-roundtrip``); the name is the instance within
+# it.
+_TENANT_ID = "roundtrip"
+_INSTANCE_NAME = "roundtrip-live"
+
+# The Bearer token this test configures and presents. The value is arbitrary —
+# the test both sets it (below) and sends it, so the auth gate accepts it.
+_TOKEN = "live-roundtrip-token"
+_AUTH_HEADER = {"Authorization": f"Bearer {_TOKEN}"}
+
+# Reaching Ready means the operator pulls the MariaDB image and starts a
+# StatefulSet, which is slow on a cold cluster. Poll generously (minutes) so a
+# working seam is not mistaken for a broken one by an impatient timeout.
+_READY_TIMEOUT_SECONDS = 300
+_POLL_INTERVAL_SECONDS = 5
+
+
+@pytest.fixture
+def configured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Configure a known Bearer token for the duration of one test.
+
+    Sets the environment variable the settings read from, clears the cached
+    settings so the value takes effect, and clears it again on teardown so it
+    can't leak into the next test.
+    """
+    monkeypatch.setenv("MARIADB_API_TOKEN", _TOKEN)
+    get_settings.cache_clear()
+    yield _TOKEN
+    get_settings.cache_clear()
+
+
+def test_provision_and_observe_ready_through_the_api(configured_token: str) -> None:
+    """Create an instance via the API, poll it to Ready, then clean it up.
+
+    Drives the real user loop: ``POST /instances`` provisions the instance, then
+    repeated ``GET /instances/{tenant}/{name}`` reads its status live from the
+    cluster until it reports ``Ready``. The status must pass through a non-Ready
+    state first — the operator cannot truthfully report Ready before the database
+    Pods are actually up, so seeing Ready immediately would mean a false Ready.
+
+    Cleanup runs in a ``finally`` block so the underlying resource is deleted even
+    if the poll times out or an assertion fails, mirroring the product's promise
+    never to leave orphaned instances behind. The tenant namespace itself is left
+    in place — namespace teardown is out of scope for this slice.
+    """
+    client = TestClient(app)
+    namespace = namespace_for_tenant(_TENANT_ID)
+
+    # A previous run that was killed hard (for example, the machine rebooted
+    # mid-test) can leave this instance behind, which would make the create below
+    # fail with a 409 Conflict. Delete any leftover first; a 404 just means there
+    # was nothing to clean up. We use the low-level client directly here because
+    # this slice ships no delete route yet.
+    k8s = MariaDBClient()
+    _delete_ignoring_missing(k8s, namespace, _INSTANCE_NAME)
+
+    try:
+        create_response = client.post(
+            "/instances",
+            headers=_AUTH_HEADER,
+            json={"name": _INSTANCE_NAME, "tenant_id": _TENANT_ID},
+        )
+        assert create_response.status_code == 201, create_response.text
+
+        body = create_response.json()
+        assert body["id"] == f"{_TENANT_ID}/{_INSTANCE_NAME}"
+        assert body["namespace"] == namespace
+
+        # The resource must genuinely exist in the derived tenant namespace, not
+        # just be echoed back in the response. Reading it back through the client
+        # confirms the API actually created it where it claimed to.
+        k8s.get_mariadb(namespace, _INSTANCE_NAME)
+
+        # Poll the status until Ready, remembering whether we ever saw a non-Ready
+        # state. A cold cluster starts non-Ready and flips to Ready only once the
+        # operator's Ready condition is genuinely True.
+        saw_non_ready = False
+        ready = False
+        deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            status = _get_status(client)
+            if status == "Ready":
+                ready = True
+                break
+            saw_non_ready = True
+            time.sleep(_POLL_INTERVAL_SECONDS)
+
+        assert ready, (
+            f"instance '{_INSTANCE_NAME}' did not reach Ready within {_READY_TIMEOUT_SECONDS}s"
+        )
+        assert saw_non_ready, (
+            "instance reported Ready on the very first read — a real reconciliation "
+            "must pass through a non-Ready state first, so this looks like a false Ready"
+        )
+    finally:
+        # Always attempt cleanup so no instance is orphaned, even if the poll timed
+        # out or an assertion failed above.
+        _delete_ignoring_missing(k8s, namespace, _INSTANCE_NAME)
+
+
+def _get_status(client: TestClient) -> str:
+    """Read the instance's current status through the API, asserting a 200."""
+    response = client.get(
+        f"/instances/{_TENANT_ID}/{_INSTANCE_NAME}",
+        headers=_AUTH_HEADER,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["status"]
+
+
+def _delete_ignoring_missing(k8s: MariaDBClient, namespace: str, name: str) -> None:
+    """Delete a MariaDB resource, treating "already gone" (404) as success."""
+    try:
+        k8s.delete_mariadb(namespace, name)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise

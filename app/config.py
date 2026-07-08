@@ -2,7 +2,7 @@
 
 Centralizes config reading so other parts of the app don't re-read the
 environment themselves. Fields are env-overridable with the ``MARIADB_API_``
-prefix (e.g. ``MARIADB_API_NAMESPACE``).
+prefix (e.g. ``MARIADB_API_NAMESPACE_PREFIX``).
 """
 
 from functools import lru_cache
@@ -14,9 +14,6 @@ class Settings(BaseSettings):
     """Runtime configuration for the MariaDB provisioning API."""
 
     model_config = SettingsConfigDict(env_prefix="MARIADB_API_")
-
-    # Fixed target namespace for the operator round-trip.
-    namespace: str = "mariadb-scaffold"
 
     # Prefix applied to every per-tenant namespace name. Each tenant's MariaDB
     # instances live in their own namespace named ``<prefix><sanitized-tenant>``
