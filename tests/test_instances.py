@@ -18,6 +18,7 @@ from app.instances import (
     build_mariadb_body,
     create_instance,
     get_instance,
+    list_instances,
     namespace_for_tenant,
     status_from_cr,
     tenant_label_value,
@@ -225,6 +226,105 @@ def test_get_instance_reads_and_maps_status() -> None:
     assert result.id == "acme/db1"
     assert result.namespace == "tenant-acme"
     assert result.status == InstanceStatus.pending
+
+
+# --- list_instances -----------------------------------------------------------
+
+
+class _FakeListClient:
+    """A stand-in for ``MariaDBClient`` that records the selector it was asked for.
+
+    ``list_instances`` is the only method these tests drive, so this fake records
+    the label selector it was called with (for asserting selector construction)
+    and returns whatever canned resources the test configured.
+    """
+
+    def __init__(self, items: list[dict]) -> None:
+        self._items = items
+        self.selectors: list[str] = []
+
+    def list_mariadb(self, label_selector: str) -> list[dict]:
+        self.selectors.append(label_selector)
+        return self._items
+
+
+def _listed_cr(tenant: str, name: str, *, ready: bool = False) -> dict:
+    """Build a minimal listed ``MariaDB`` resource with the labels a list returns.
+
+    Mirrors the shape ``list_cluster_custom_object`` yields per item: metadata
+    with the tenant label and a namespace, plus an optional Ready condition.
+    """
+    conditions = [{"type": "Ready", "status": "True"}] if ready else []
+    return {
+        "metadata": {
+            "name": name,
+            "namespace": f"tenant-{tenant}",
+            "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE, TENANT_LABEL: tenant},
+        },
+        "status": {"conditions": conditions},
+    }
+
+
+def test_list_instances_unfiltered_selector_is_managed_by_only() -> None:
+    """With no tenant filter, the selector constrains to managed-by resources only."""
+    client = _FakeListClient([])
+
+    list_instances(client)
+
+    assert client.selectors == [f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"]
+
+
+def test_list_instances_filtered_selector_appends_sanitized_tenant() -> None:
+    """A tenant filter appends the tenant label using the sanitized value."""
+    client = _FakeListClient([])
+
+    list_instances(client, tenant_id="Acme_Corp")
+
+    expected = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE},{TENANT_LABEL}=acme-corp"
+    assert client.selectors == [expected]
+
+
+def test_list_instances_maps_each_item() -> None:
+    """Each listed resource maps to the right id/tenant/name/namespace/status."""
+    client = _FakeListClient([_listed_cr("acme", "db1", ready=True)])
+
+    (result,) = list_instances(client)
+
+    assert result.id == "acme/db1"
+    assert result.tenant_id == "acme"
+    assert result.name == "db1"
+    assert result.namespace == "tenant-acme"
+    assert result.status == InstanceStatus.ready
+
+
+def test_list_instances_sorts_by_tenant_then_name() -> None:
+    """Results come back sorted by (tenant, name) regardless of API-server order."""
+    client = _FakeListClient(
+        [
+            _listed_cr("beta", "db2"),
+            _listed_cr("acme", "db2"),
+            _listed_cr("acme", "db1"),
+        ]
+    )
+
+    results = list_instances(client)
+
+    assert [(r.tenant_id, r.name) for r in results] == [
+        ("acme", "db1"),
+        ("acme", "db2"),
+        ("beta", "db2"),
+    ]
+
+
+def test_list_instances_rejects_unsanitizable_tenant_filter() -> None:
+    """An unsanitizable tenant filter is rejected with a 422 before any list call."""
+    client = _FakeListClient([])
+
+    with pytest.raises(HTTPException) as exc_info:
+        list_instances(client, tenant_id="___")
+    assert exc_info.value.status_code == 422
+    # The invalid filter is caught before we ever hit the cluster.
+    assert client.selectors == []
 
 
 # --- ensure_namespace client primitive ---------------------------------------

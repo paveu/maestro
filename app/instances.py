@@ -233,6 +233,52 @@ def get_instance(client: object, tenant_id: str, name: str) -> InstanceResponse:
     return _to_response(tenant_id, name, namespace, cr)
 
 
+def list_instances(client: object, tenant_id: str | None = None) -> list[InstanceResponse]:
+    """List instances live from the cluster, optionally filtered to one tenant.
+
+    Reads every ``MariaDB`` resource this service manages in a single cluster-wide
+    call, letting the Kubernetes API server do the filtering via a label selector.
+    The selector always constrains to maestro-managed resources; when a
+    ``tenant_id`` is given it also constrains to that tenant's label, so the
+    caller sees only that tenant's instances. An invalid ``tenant_id`` is rejected
+    with the same 422 as the create and get paths, keeping "what is a valid tenant
+    id" a single rule across all three endpoints.
+
+    Each returned resource is mapped to the same ``InstanceResponse`` shape the
+    single-instance endpoints use, with its live status derived from the
+    operator's conditions. The results are sorted by ``(tenant_id, name)`` so the
+    order is stable — Kubernetes does not guarantee any particular list order.
+    """
+    selector = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
+    if tenant_id is not None:
+        # Reuse the create-time sanitizer so the selector matches exactly the
+        # label value stamped on the resource, and so an unsanitizable filter is
+        # rejected here rather than silently matching nothing.
+        selector += f",{TENANT_LABEL}={tenant_label_value(tenant_id)}"
+
+    responses = [_response_from_listed_cr(cr) for cr in client.list_mariadb(selector)]
+    return sorted(responses, key=lambda r: (r.tenant_id, r.name))
+
+
+def _response_from_listed_cr(cr: dict) -> InstanceResponse:
+    """Build an ``InstanceResponse`` from a resource returned by a list call.
+
+    Unlike the single-instance read, a listed resource does not come with the
+    caller's original tenant id — we only know what is on the resource itself. So
+    the identity is read back from the resource's own metadata: the tenant from
+    the ownership label (the sanitized form stamped at create), and the name and
+    namespace from the standard metadata. A missing tenant label falls back to an
+    empty string rather than raising, so one oddly-labelled resource can't fail
+    the whole list.
+    """
+    metadata = cr.get("metadata") or {}
+    labels = metadata.get("labels") or {}
+    tenant_id = labels.get(TENANT_LABEL, "")
+    name = metadata.get("name", "")
+    namespace = metadata.get("namespace", "")
+    return _to_response(tenant_id, name, namespace, cr)
+
+
 def _to_response(tenant_id: str, name: str, namespace: str, cr: dict) -> InstanceResponse:
     """Assemble the caller-facing representation of an instance."""
     return InstanceResponse(
