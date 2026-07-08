@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install uv (Python package manager) and enable caching
-        uses: astral-sh/setup-uv@v8
+        uses: astral-sh/setup-uv@v8.3.2
         with:
           enable-cache: true
 
@@ -34,4 +34,7 @@ jobs:
         run: uv run ruff check .
 
       - name: Run the test suite
-        run: uv run pytest
+        # -rs prints a summary of skipped tests with their reasons, so the log
+        # makes it explicit that the live round-trip skipped (no cluster on the
+        # runner) rather than silently vanishing.
+        run: uv run pytest -rs
