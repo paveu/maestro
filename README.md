@@ -4,8 +4,6 @@ A small, authorized, audited HTTP API that provisions **MariaDB database instanc
 
 The API accepts a *desired state* (name, minimal spec, tenant) and materializes a real, reconciling `MariaDB` Custom Resource in the cluster. It reports each instance's status as the **live truth of the cluster's reconciliation** — never a stored guess. That "declarative wish → real reconciled resource" gap is the whole point; this is not empty CRUD over a database table.
 
-> **Status: implemented / portfolio exercise.** The full instance CRUD, Bearer-token auth, live status reporting, per-tenant namespaces, and structured errors are built and tested (unit, API, and a live round-trip against a real cluster). This project runs entirely on a local Kubernetes cluster — there is no cloud deploy.
-
 ---
 
 ## What it does
@@ -51,63 +49,87 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 
 ## Running locally
 
-This project runs **entirely on your machine** — no cloud deploy. You need a local Kubernetes cluster with the MariaDB Operator installed once, then the API runs against it.
+This project runs **entirely on your machine** — no cloud deploy. The whole workflow is driven by the `Makefile`; run `make help` to list every target.
+
+The two lifecycles are kept separate on purpose: the **local Kubernetes cluster** is slow to build (image pulls take minutes), so you bring it up once and leave it running, while the **API container** starts and stops in seconds against it.
 
 ### Prerequisites
 
-- [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
-- [`kind`](https://kind.sigs.k8s.io/) or [`k3d`](https://k3d.io/) — a local Kubernetes cluster
-- [`kubectl`](https://kubernetes.io/docs/tasks/tools/) and [`helm`](https://helm.sh/docs/intro/install/)
+- [`kind`](https://kind.sigs.k8s.io/) — the local Kubernetes cluster
+- [`kubectl`](https://kubernetes.io/docs/tasks/tools/) and [`helm`](https://helm.sh/docs/intro/install/) — to install and inspect the operator
+- [Docker Compose](https://docs.docker.com/compose/) — runs the API container (uses host networking, so **Linux only**)
+- [`uv`](https://docs.astral.sh/uv/getting-started/installation/) — only needed to run tests/lint on the host
 
-### 1. Create a local cluster
-
-```bash
-kind create cluster --name mariadb-api
-```
-
-### 2. Install the MariaDB Operator (one-time infrastructure setup)
-
-The operator is a controller you install **once** — the API does not create it. It watches for `MariaDB` Custom Resources and reconciles them into real workloads.
+### 1. Bring up the cluster + MariaDB Operator (one-time, slow)
 
 ```bash
-helm repo add mariadb-operator https://helm.mariadb.com/mariadb-operator
-helm repo update
-helm install mariadb-operator mariadb-operator/mariadb-operator \
-  --namespace mariadb-operator --create-namespace
+make cluster-up
 ```
 
-Verify the operator is running:
+This creates the `mariadb-api` kind cluster and installs the MariaDB Operator (CRDs first, then the operator) into the `mariadb-operator` namespace. It's idempotent — re-running skips the create if the cluster already exists. The operator is a controller you install **once**; the API never creates it, it just materializes `MariaDB` Custom Resources that the operator reconciles into real workloads.
+
+Verify it's healthy:
 
 ```bash
-kubectl get pods -n mariadb-operator
+make cluster-status   # operator pods + any MariaDB instances in the cluster
 ```
 
-### 3. Run the API
+### 2. Start the API
 
 ```bash
-uv sync
-uv run uvicorn app.main:app --reload
+make start
 ```
 
-The API reads your local kubeconfig (`~/.kube/config`) to talk to the cluster. Interactive OpenAPI docs will be available at `http://localhost:8000/docs`.
+This builds and starts the API container against your local cluster (it mounts `~/.kube` read-only to reach the kind API server). Once up:
 
-### 4. Try the core flow
+- API → <http://localhost:18800>
+- Docs → <http://localhost:18800/docs>
+- Health → <http://localhost:18800/healthz>
+
+Check `GET /healthz` — a healthy setup returns `{"status": "ok", "cluster_reachable": true}`. `status` is always `ok` (the process is alive); `cluster_reachable` is a live probe of whether the app can talk to your cluster.
+
+> **Auth token.** Protected routes are gated by a static Bearer token read from `MARIADB_API_TOKEN`, and the gate **fails closed** — with no token configured, every protected route returns `401` (only `/healthz` and `/docs` stay open). Before `make start`, copy the template and set a token:
+>
+> ```bash
+> cp .env.example .env
+> python3 -c "import secrets; print('MARIADB_API_TOKEN=' + secrets.token_urlsafe(32))" > .env
+> ```
+>
+> `.env` is gitignored; `docker-compose.local.yml` loads it via `env_file`, so `make start` picks the token up automatically. Pass that same token as `Authorization: Bearer <token>` on the instance routes.
+
+> **`cluster_reachable: false` on rootless Docker.** `~/.kube/config` is mode `600` (owner-only). Under [rootless Docker](https://docs.docker.com/engine/security/rootless/) your host UID maps to *in-container root*, so `docker-compose.local.yml` runs the container as `user: "0:0"` (with `KUBECONFIG` pointed at the mounted path) to read it — this is not privileged, it's your unprivileged host user. If you still see `cluster_reachable: false`, confirm the cluster is up (`make cluster-status`) and that the kubeconfig is readable inside the container (`make logs` will show the underlying error, e.g. a `PermissionError` on the config file).
+
+Everyday container commands:
+
+```bash
+make logs      # follow the API logs
+make restart   # stop + start
+make stop      # stop and remove the container
+```
+
+### 3. Try the core flow
 
 ```bash
 # Create an instance
-curl -X POST http://localhost:8000/instances \
+curl -X POST http://localhost:18800/instances \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"name": "demo", "tenant_id": "acme", "spec": {"storage": "1Gi"}}'
 
 # Watch it reconcile Pending -> Ready
-curl http://localhost:8000/instances/acme/demo -H "Authorization: Bearer <token>"
+curl http://localhost:18800/instances/acme/demo -H "Authorization: Bearer <token>"
 
 # See the real cluster resources appear
-kubectl get mariadb -A
+make cluster-status
 
 # Tear it down
-curl -X DELETE http://localhost:8000/instances/acme/demo -H "Authorization: Bearer <token>"
+curl -X DELETE http://localhost:18800/instances/acme/demo -H "Authorization: Bearer <token>"
+```
+
+### 4. Tear down the cluster (when you're done)
+
+```bash
+make cluster-down   # deletes the kind cluster and everything in it
 ```
 
 ---
@@ -117,8 +139,9 @@ curl -X DELETE http://localhost:8000/instances/acme/demo -H "Authorization: Bear
 CI runs on GitHub Actions: **tests + lint on every pull request** (no deploy step — this is a local-only project). A green check signals a tested codebase without anything shipping live.
 
 ```bash
-uv run pytest        # tests
-uv run ruff check .  # lint
+make sync   # install/refresh the environment from pyproject.toml
+make test   # run the pytest suite (the live round-trip skips without a cluster)
+make lint   # lint with ruff
 ```
 
 ---

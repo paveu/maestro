@@ -8,6 +8,13 @@
 #     is the container itself, so the app can't reach the cluster. Host networking
 #     makes the host loopback the container's loopback. Linux only (fine here).
 #   * ~/.kube mounted read-only so the client can load kubeconfig.
+#   * user "0:0" + KUBECONFIG — kubeconfig is mode 600 (owner-only). Under
+#     rootless Docker your host UID maps to in-container root, so running as root
+#     is what lets the process READ the mounted config; the image's non-root
+#     "app" user (a different in-container UID) gets EACCES otherwise, and the
+#     app swallows that into `cluster_reachable: false`. Root here is NOT
+#     privileged — it is your unprivileged host user. KUBECONFIG points the
+#     client at the mounted path rather than root's empty /root/.kube.
 #
 # Because of host networking there is no `ports:` mapping — uvicorn binds the host
 # directly. Non-default port on purpose (avoid clashing with anything on 8000):
@@ -24,10 +31,23 @@ services:
     # Host networking so the container reaches the local kind/k3d API server that
     # kubeconfig points at (127.0.0.1). Linux only.
     network_mode: host
+    # Run as root so the process can read the owner-only (mode 600) kubeconfig:
+    # under rootless Docker in-container root == your host UID, which owns it.
+    # See the header comment. Not privileged — it's your unprivileged host user.
+    user: "0:0"
+    environment:
+      # Point the k8s client at the mounted kubeconfig. Needed because as root
+      # the client would otherwise look in /root/.kube (empty), not /home/app.
+      KUBECONFIG: /home/app/.kube/config
+    # Local dev secrets (MARIADB_API_TOKEN, ...). Gitignored; copy .env.example
+    # to .env first. Auth fails closed, so without a token every protected route
+    # returns 401. The file is optional at parse time (required: false) so the
+    # stack still builds before you create it.
+    env_file:
+      - path: .env
+        required: false
     # Override the image CMD's port so we land on the unique host port 18800.
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18800"]
     volumes:
       # Read-only kubeconfig + client certs so the k8s client can load config.
-      # The container runs as the non-root "app" user (see Dockerfile), so the
-      # target is that user's home rather than /root.
       - "${HOME}/.kube:/home/app/.kube:ro"
