@@ -1,0 +1,101 @@
+"""Kubernetes client wrapper for the MariaDB Operator.
+
+Everything that talks to the Kubernetes cluster goes through this module, so the
+rest of the application never has to deal with raw Kubernetes client details.
+It loads the client configuration and exposes small helpers for creating,
+reading, and deleting the operator's ``MariaDB`` custom resources.
+"""
+
+from kubernetes import client, config
+from kubernetes.config.config_exception import ConfigException
+
+from app.config import get_settings
+
+# The MariaDB Operator registers its custom resource under this API group,
+# version, and plural name. Together they tell the Kubernetes API server which
+# resource kind we mean when we say "a MariaDB". They are fixed by the operator,
+# so we hard-code them in one place instead of scattering the strings around.
+GROUP = "k8s.mariadb.com"
+VERSION = "v1alpha1"
+PLURAL = "mariadbs"
+
+
+def load_cluster_config() -> None:
+    """Load the Kubernetes client configuration.
+
+    First tries the "in-cluster" configuration, which works automatically when
+    this application runs inside a Kubernetes pod. If that is not available (the
+    normal case during local development), it falls back to a local kubeconfig
+    file — either the path/context set in application settings, or the standard
+    ``~/.kube/config`` when no override is given.
+    """
+    try:
+        config.load_incluster_config()
+    except ConfigException:
+        settings = get_settings()
+        config.load_kube_config(
+            config_file=settings.kubeconfig,
+            context=settings.kube_context,
+        )
+
+
+def cluster_reachable() -> bool:
+    """Report whether the Kubernetes cluster is reachable right now.
+
+    Loads the client configuration and makes one cheap API call (asking the API
+    server for its version). Any failure at all — missing config, cluster down,
+    network error — is treated as "not reachable" and returned as ``False``
+    rather than raised. This lets the liveness endpoint report connectivity
+    without ever crashing when the cluster happens to be unavailable.
+    """
+    try:
+        load_cluster_config()
+        client.VersionApi().get_code()
+        return True
+    except Exception:
+        return False
+
+
+class MariaDBClient:
+    """Thin wrapper over the Kubernetes API for ``MariaDB`` custom resources.
+
+    Provides just the primitives the rest of the app needs — create, read, and
+    delete a single ``MariaDB`` resource — with the operator's group/version/
+    plural encapsulated here. Errors from the Kubernetes client (``ApiException``)
+    are intentionally left to propagate unchanged; translating them into the
+    application's error format is handled elsewhere.
+    """
+
+    def __init__(self) -> None:
+        load_cluster_config()
+        self._api = client.CustomObjectsApi()
+
+    def create_mariadb(self, namespace: str, body: dict) -> dict:
+        """Create a ``MariaDB`` resource from ``body`` in the given namespace."""
+        return self._api.create_namespaced_custom_object(
+            group=GROUP,
+            version=VERSION,
+            namespace=namespace,
+            plural=PLURAL,
+            body=body,
+        )
+
+    def get_mariadb(self, namespace: str, name: str) -> dict:
+        """Fetch the current state of a named ``MariaDB`` resource."""
+        return self._api.get_namespaced_custom_object(
+            group=GROUP,
+            version=VERSION,
+            namespace=namespace,
+            plural=PLURAL,
+            name=name,
+        )
+
+    def delete_mariadb(self, namespace: str, name: str) -> None:
+        """Delete a named ``MariaDB`` resource."""
+        self._api.delete_namespaced_custom_object(
+            group=GROUP,
+            version=VERSION,
+            namespace=namespace,
+            plural=PLURAL,
+            name=name,
+        )
