@@ -1,0 +1,111 @@
+"""Tests for the static Bearer token gate.
+
+These run everywhere — they need no cluster — so they always execute in
+continuous integration. They exercise every branch of the gate through the
+temporary ``/auth-check`` probe route, plus confirm the liveness probe stays
+open.
+
+The configured token comes from application settings, which are cached. Each
+test sets the ``MARIADB_API_TOKEN`` environment variable and clears that cache
+so the gate sees the value the test intends.
+"""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import get_settings
+from app.main import app
+
+client = TestClient(app)
+
+CONFIGURED_TOKEN = "s3cret-token"
+
+
+@pytest.fixture
+def configured_token(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Configure a known Bearer token for the duration of one test.
+
+    Sets the environment variable the settings read from, then clears the
+    settings cache so the new value takes effect. The cache is cleared again on
+    teardown so a stale value can't leak into the next test.
+    """
+    monkeypatch.setenv("MARIADB_API_TOKEN", CONFIGURED_TOKEN)
+    get_settings.cache_clear()
+    yield CONFIGURED_TOKEN
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def unconfigured_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure no Bearer token is configured for the duration of one test."""
+    monkeypatch.delenv("MARIADB_API_TOKEN", raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_missing_authorization_header_is_rejected(configured_token: str) -> None:
+    """A request with no ``Authorization`` header is rejected with 401."""
+    response = client.get("/auth-check")
+
+    assert response.status_code == 401
+
+
+def test_malformed_authorization_header_is_rejected(configured_token: str) -> None:
+    """A header that is not ``Bearer <token>`` is rejected with 401.
+
+    Covers both a non-Bearer scheme and a Bearer scheme with an empty token.
+    """
+    non_bearer = client.get(
+        "/auth-check",
+        headers={"Authorization": f"Basic {configured_token}"},
+    )
+    empty_token = client.get(
+        "/auth-check",
+        headers={"Authorization": "Bearer "},
+    )
+
+    assert non_bearer.status_code == 401
+    assert empty_token.status_code == 401
+
+
+def test_wrong_token_is_rejected(configured_token: str) -> None:
+    """A well-formed Bearer header carrying the wrong token is rejected."""
+    response = client.get(
+        "/auth-check",
+        headers={"Authorization": "Bearer not-the-right-token"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_correct_token_is_accepted(configured_token: str) -> None:
+    """The configured token reaches the handler and gets a 200 body."""
+    response = client.get(
+        "/auth-check",
+        headers={"Authorization": f"Bearer {configured_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"authenticated": True}
+
+
+def test_healthz_is_open_without_a_token(configured_token: str) -> None:
+    """The liveness probe stays reachable with no token, even when one is set."""
+    response = client.get("/healthz")
+
+    assert response.status_code == 200
+
+
+def test_unconfigured_token_fails_closed(unconfigured_token: None) -> None:
+    """With no token configured, a protected route rejects every request.
+
+    A valid-looking Bearer header must still be rejected, because the gate fails
+    closed rather than leaving the route open when misconfigured.
+    """
+    response = client.get(
+        "/auth-check",
+        headers={"Authorization": "Bearer anything"},
+    )
+
+    assert response.status_code == 401
