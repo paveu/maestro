@@ -182,6 +182,17 @@ async def handle_unexpected_error(request: object, exc: Exception) -> JSONRespon
     )
 
 
+# The error handlers reshape every failure into ``ErrorResponse``, but FastAPI
+# only advertises a model in the OpenAPI schema when a route references it.
+# Attaching this to a route's ``responses`` documents that the route's error
+# responses use the shared contract and makes the ``ErrorResponse`` shape show up
+# in ``/docs``. The status code here is only a representative example for the
+# schema — the actual status is chosen at runtime by the handlers.
+ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
+    "default": {"model": ErrorResponse, "description": "Structured error response."}
+}
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Wire all four error handlers onto the FastAPI app.
 

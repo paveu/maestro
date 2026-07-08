@@ -1,0 +1,75 @@
+"""HTTP routes for provisioning and observing MariaDB instances.
+
+Two endpoints live here, both behind the Bearer token gate:
+
+- ``POST /instances`` creates a new instance for a tenant and returns its
+  initial representation.
+- ``GET /instances/{tenant_id}/{name}`` reads a single instance's current state
+  live from the cluster.
+
+The routes are deliberately thin: they delegate every decision to the instance
+service layer (``app.instances``) and let any error — a rejected token, an
+invalid tenant id, a duplicate name, a missing instance — flow out to the shared
+error contract, which turns it into the structured ``{"code", "message"}`` body.
+"""
+
+from fastapi import APIRouter, Depends, status
+
+from app.auth import require_token
+from app.errors import ERROR_RESPONSES
+from app.instances import create_instance, get_instance
+from app.k8s import MariaDBClient
+from app.schemas import CreateInstanceRequest, InstanceResponse
+
+
+def get_client() -> MariaDBClient:
+    """Provide the Kubernetes client the routes talk to.
+
+    This is a FastAPI dependency so tests can override it (via
+    ``app.dependency_overrides``) with a mock client, exercising the routes
+    without a real cluster. In production it builds a live ``MariaDBClient``.
+    """
+    return MariaDBClient()
+
+
+# Every route on this router requires a valid Bearer token, and every route
+# documents that its errors use the shared structured error shape. Because the
+# gate is declared on the router, a request without a valid token is rejected
+# before any handler — and before the Kubernetes client is ever built — so an
+# unauthenticated caller can neither create nor read anything.
+router = APIRouter(
+    prefix="/instances",
+    tags=["instances"],
+    dependencies=[Depends(require_token)],
+    responses=ERROR_RESPONSES,
+)
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create(
+    request: CreateInstanceRequest,
+    client: MariaDBClient = Depends(get_client),
+) -> InstanceResponse:
+    """Provision a new instance for a tenant.
+
+    Ensures the tenant's namespace exists, creates the ``MariaDB`` resource in
+    it, and returns the instance with its initial status. Creating an instance
+    whose ``(tenant_id, name)`` already exists surfaces as a structured 409
+    conflict; a tenant id that can't form a valid namespace name, or an invalid
+    spec, surfaces as a structured 422.
+    """
+    return create_instance(client, request)
+
+
+@router.get("/{tenant_id}/{name}")
+def read(
+    tenant_id: str,
+    name: str,
+    client: MariaDBClient = Depends(get_client),
+) -> InstanceResponse:
+    """Read a single instance's current state, live from the cluster.
+
+    The status is derived from what the operator currently reports, so it is
+    never stale. A tenant/name that does not exist surfaces as a structured 404.
+    """
+    return get_instance(client, tenant_id, name)

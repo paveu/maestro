@@ -1,8 +1,10 @@
 """Tests for the structured error contract.
 
 These run everywhere — they need no cluster — so they always execute in
-continuous integration. A synthetic Kubernetes error is raised through the
-temporary ``/error-check`` probe, so no real API server is involved.
+continuous integration. The Kubernetes client the instance routes depend on is
+replaced with a mock that raises the ``ApiException`` a real operator would, so
+the operator-error mapping is exercised through a real HTTP request without an
+API server.
 
 Together they lock in two things for every failure the API can produce:
 
@@ -17,6 +19,7 @@ from collections.abc import Iterator
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from kubernetes.client.rest import ApiException
 
 from app.config import get_settings
 from app.errors import (
@@ -25,6 +28,7 @@ from app.errors import (
     register_exception_handlers,
 )
 from app.main import app
+from app.routes.instances import get_client
 
 # Re-raising server exceptions would let an unhandled error escape into the test
 # instead of being turned into a response, which is exactly the path the
@@ -33,11 +37,34 @@ from app.main import app
 client = TestClient(app, raise_server_exceptions=False)
 
 CONFIGURED_TOKEN = "s3cret-token"
+AUTH_HEADER = {"Authorization": f"Bearer {CONFIGURED_TOKEN}"}
 
-# A fragment of the raw error detail the probe route attaches to its synthetic
-# Kubernetes error's ``.body`` — the kind of internal detail a real API-server
-# error carries. It must never appear in any caller-facing response.
+# A protected route to drive operator errors through. A get reads an instance
+# live from the (faked) client, so a fake that raises on get lets us exercise
+# the operator-error mapping end-to-end through a real request.
+PROTECTED_PATH = "/instances/acme/db1"
+
+# Fragments of the internal detail a real API-server error carries — the reason
+# text and the raw ``.body``. Neither may ever appear in a caller-facing body.
+OPERATOR_REASON_MARKER = "raw operator reason detail"
 OPERATOR_BODY_MARKER = "raw Kubernetes API server detail"
+
+
+class _RaisingClient:
+    """A fake ``MariaDBClient`` whose get raises a synthetic operator error.
+
+    The synthetic error carries a recognizable reason and ``.body`` — the kind
+    of internal detail a real API-server error holds — so a test can prove none
+    of it leaks into the structured response.
+    """
+
+    def __init__(self, status: int) -> None:
+        self._status = status
+
+    def get_mariadb(self, namespace: str, name: str) -> dict:
+        error = ApiException(status=self._status, reason=OPERATOR_REASON_MARKER)
+        error.body = f'{{"kind":"Status","message":"{OPERATOR_BODY_MARKER}"}}'
+        raise error
 
 
 @pytest.fixture
@@ -52,6 +79,21 @@ def configured_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     get_settings.cache_clear()
     yield CONFIGURED_TOKEN
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def raising_client() -> Iterator[type]:
+    """Provide a factory to override the route client with a raising fake.
+
+    Yields a helper that installs a ``_RaisingClient`` for a chosen upstream
+    status; the override is removed on teardown.
+    """
+
+    def install(status: int) -> None:
+        app.dependency_overrides[get_client] = lambda: _RaisingClient(status)
+
+    yield install
+    app.dependency_overrides.pop(get_client, None)
 
 
 def _assert_is_error_body(payload: object) -> None:
@@ -77,7 +119,7 @@ def test_auth_401_body_is_reshaped_with_header_preserved(
     ``WWW-Authenticate: Bearer``, which is part of the 401 HTTP contract and is
     easy to lose when reshaping the body.
     """
-    response = client.get("/auth-check")
+    response = client.get(PROTECTED_PATH)
 
     assert response.status_code == 401
     payload = response.json()
@@ -86,15 +128,21 @@ def test_auth_401_body_is_reshaped_with_header_preserved(
     assert response.headers["WWW-Authenticate"] == "Bearer"
 
 
-def test_validation_error_is_reshaped_without_leaking_internals() -> None:
-    """A bad query parameter yields a generic 422, not pydantic internals.
+def test_validation_error_is_reshaped_without_leaking_internals(
+    configured_token: str,
+) -> None:
+    """A bad request body yields a generic 422, not pydantic internals.
 
-    The probe's ``status`` parameter is typed as an integer; sending a
-    non-integer drives a request-validation failure. The response must be the
-    structured body with a generic message — none of pydantic's per-field
-    detail (which mentions the field name and the raw input) may appear.
+    ``replicas`` below the allowed minimum drives a request-validation failure.
+    The response must be the structured body with a generic message — none of
+    pydantic's per-field detail (which names the field and echoes the input) may
+    appear.
     """
-    response = client.get("/error-check", params={"status": "not-an-int"})
+    response = client.post(
+        "/instances",
+        headers=AUTH_HEADER,
+        json={"name": "db1", "tenant_id": "acme", "spec": {"replicas": 0}},
+    )
 
     assert response.status_code == 422
     payload = response.json()
@@ -102,19 +150,22 @@ def test_validation_error_is_reshaped_without_leaking_internals() -> None:
     assert payload["code"] == "validation_error"
     # pydantic's default detail names the offending field and echoes the input;
     # neither should be present in our generic message.
-    assert "status" not in payload["message"]
-    assert "not-an-int" not in payload["message"]
+    assert "replicas" not in payload["message"]
 
 
 @pytest.mark.parametrize("status", [404, 409])
-def test_operator_passthrough_status_is_preserved(status: int) -> None:
+def test_operator_passthrough_status_is_preserved(
+    configured_token: str, raising_client, status: int
+) -> None:
     """Caller-meaningful upstream statuses are surfaced unchanged.
 
     A 404 or 409 from the Kubernetes API server tells the caller "not found" or
     "conflict" — safe to pass through — while the raw upstream detail is kept
     out of the body.
     """
-    response = client.get("/error-check", params={"status": status})
+    raising_client(status)
+
+    response = client.get(PROTECTED_PATH, headers=AUTH_HEADER)
 
     assert response.status_code == status
     payload = response.json()
@@ -122,25 +173,29 @@ def test_operator_passthrough_status_is_preserved(status: int) -> None:
     # Neither the synthetic error's reason text nor its raw ``.body`` (the kind
     # of detail a real API-server error carries) may leak into any part of the
     # caller's response.
-    assert "Synthetic operator error" not in payload["message"]
+    assert OPERATOR_REASON_MARKER not in response.text
     assert OPERATOR_BODY_MARKER not in response.text
 
 
 @pytest.mark.parametrize("status", [500, 503, 418])
-def test_operator_unsafe_status_collapses_to_502(status: int) -> None:
+def test_operator_unsafe_status_collapses_to_502(
+    configured_token: str, raising_client, status: int
+) -> None:
     """Upstream 5xx / unrecognized statuses collapse to 502.
 
     We must not surface an upstream server error (or an unknown status) as-is;
     it becomes a 502 ("an upstream service we depend on failed") with the
     structured body.
     """
-    response = client.get("/error-check", params={"status": status})
+    raising_client(status)
+
+    response = client.get(PROTECTED_PATH, headers=AUTH_HEADER)
 
     assert response.status_code == 502
     payload = response.json()
     _assert_is_error_body(payload)
     assert payload["code"] == "upstream_error"
-    assert "Synthetic operator error" not in payload["message"]
+    assert OPERATOR_REASON_MARKER not in response.text
     assert OPERATOR_BODY_MARKER not in response.text
 
 
