@@ -1,0 +1,21 @@
+# Claude Code / agent tooling
+.claude/
+context/
+AGENTS.md
+
+# IDE
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# uv
+# (uv.lock is committed intentionally; .venv is not)
+
+# Environment
+.env
+.env.*
