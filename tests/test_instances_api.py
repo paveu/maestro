@@ -59,8 +59,10 @@ class _FakeClient:
         self.create_calls: list[tuple[str, dict]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_selectors: list[str] = []
+        self.delete_calls: list[tuple[str, str]] = []
         self.create_exception: Exception | None = None
         self.get_exception: Exception | None = None
+        self.delete_exception: Exception | None = None
 
     def ensure_namespace(self, name: str) -> None:
         self.ensured_namespaces.append(name)
@@ -80,6 +82,11 @@ class _FakeClient:
     def list_mariadb(self, label_selector: str) -> list[dict]:
         self.list_selectors.append(label_selector)
         return self._listed
+
+    def delete_mariadb(self, namespace: str, name: str) -> None:
+        self.delete_calls.append((namespace, name))
+        if self.delete_exception is not None:
+            raise self.delete_exception
 
 
 @pytest.fixture
@@ -426,3 +433,64 @@ def test_list_without_token_is_rejected_with_structured_401() -> None:
     assert response.headers["WWW-Authenticate"] == "Bearer"
     assert response.json()["code"] == "unauthorized"
     assert fake.list_selectors == []
+
+
+# --- DELETE /instances/{tenant_id}/{name} ------------------------------------
+
+
+def test_delete_returns_204_with_empty_body(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A successful delete returns 204 with no body and calls the client.
+
+    The delete goes to the derived tenant namespace with the requested name, and
+    a 204 No Content response carries no body since the resource is gone.
+    """
+    response = client.delete("/instances/acme/db1", headers=AUTH_HEADER)
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert fake_client.delete_calls == [("tenant-acme", "db1")]
+
+
+def test_delete_missing_instance_surfaces_structured_404(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A not-found instance surfaces as a structured 404 via the error contract."""
+    fake_client.delete_exception = ApiException(status=404, reason="NotFound")
+
+    response = client.delete("/instances/acme/missing", headers=AUTH_HEADER)
+
+    assert response.status_code == 404
+    assert set(response.json()) == {"code", "message"}
+    assert response.json()["code"] == "not_found"
+
+
+def test_delete_unsanitizable_tenant_is_422_and_never_calls_client(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A ``tenant_id`` that sanitizes to nothing yields a structured 422.
+
+    A value made only of underscores sanitizes to the empty string and can't form
+    a valid namespace, so it is rejected before any cluster call — matching how
+    the create/get/list paths reject a bad tenant id.
+    """
+    response = client.delete("/instances/___/db1", headers=AUTH_HEADER)
+
+    assert response.status_code == 422
+    assert set(response.json()) == {"code", "message"}
+    assert fake_client.delete_calls == []
+
+
+def test_delete_without_token_is_rejected_with_structured_401(fake_client: _FakeClient) -> None:
+    """A delete with no token is rejected with the structured 401 body + header.
+
+    The client is never touched: the gate rejects the request before the handler
+    runs, so no cluster call happens for an unauthenticated caller.
+    """
+    response = client.delete("/instances/acme/db1")
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert response.json()["code"] == "unauthorized"
+    assert fake_client.delete_calls == []

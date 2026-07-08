@@ -1,6 +1,6 @@
 """HTTP routes for provisioning and observing MariaDB instances.
 
-Three endpoints live here, all behind the Bearer token gate:
+Four endpoints live here, all behind the Bearer token gate:
 
 - ``POST /instances`` creates a new instance for a tenant and returns its
   initial representation.
@@ -8,6 +8,8 @@ Three endpoints live here, all behind the Bearer token gate:
   to a single tenant.
 - ``GET /instances/{tenant_id}/{name}`` reads a single instance's current state
   live from the cluster.
+- ``DELETE /instances/{tenant_id}/{name}`` deletes a single instance, returning
+  204 No Content on success.
 
 The routes are deliberately thin: they delegate every decision to the instance
 service layer (``app.instances``) and let any error — a rejected token, an
@@ -19,7 +21,7 @@ from fastapi import APIRouter, Depends, status
 
 from app.auth import require_token
 from app.errors import ERROR_RESPONSES
-from app.instances import create_instance, get_instance, list_instances
+from app.instances import create_instance, delete_instance, get_instance, list_instances
 from app.k8s import MariaDBClient
 from app.schemas import CreateInstanceRequest, InstanceListResponse, InstanceResponse
 
@@ -94,3 +96,20 @@ def read(
     never stale. A tenant/name that does not exist surfaces as a structured 404.
     """
     return get_instance(client, tenant_id, name)
+
+
+@router.delete("/{tenant_id}/{name}", status_code=status.HTTP_204_NO_CONTENT)
+def delete(
+    tenant_id: str,
+    name: str,
+    client: MariaDBClient = Depends(get_client),
+) -> None:
+    """Delete a single instance, returning 204 No Content on success.
+
+    Asks the operator to remove the instance's ``MariaDB`` resource; Kubernetes
+    then reclaims the pods, volumes, and secrets it owned. There is nothing to
+    return once the resource is gone, so a success carries no body. A tenant/name
+    that does not exist surfaces as a structured 404, and a tenant id that can't
+    form a valid namespace as a structured 422.
+    """
+    delete_instance(client, tenant_id, name)
