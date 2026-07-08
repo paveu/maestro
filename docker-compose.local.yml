@@ -1,0 +1,35 @@
+# Local-only Docker stack for the maestro API. Single service — no DB, no frontend.
+#
+# maestro provisions MariaDB in Kubernetes by talking to your LOCAL cluster
+# (kind/k3d) through ~/.kube/config, so the container needs to reach that cluster:
+#
+#   * network_mode: host — the kubeconfig points at https://127.0.0.1:<port>
+#     (the kind/k3d API server bound on the host). On bridge networking 127.0.0.1
+#     is the container itself, so the app can't reach the cluster. Host networking
+#     makes the host loopback the container's loopback. Linux only (fine here).
+#   * ~/.kube mounted read-only so the client can load kubeconfig.
+#
+# Because of host networking there is no `ports:` mapping — uvicorn binds the host
+# directly. Non-default port on purpose (avoid clashing with anything on 8000):
+#   api -> http://localhost:18800
+#
+# Run:   docker compose -f docker-compose.local.yml up --build
+# Stop:  docker compose -f docker-compose.local.yml down
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Host networking so the container reaches the local kind/k3d API server that
+    # kubeconfig points at (127.0.0.1). Linux only.
+    network_mode: host
+    # Override the image CMD's port so we land on the unique host port 18800.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18800"]
+    environment:
+      # Fixed target namespace for the operator round-trip (app/config.py default).
+      MARIADB_API_NAMESPACE: "mariadb-scaffold"
+    volumes:
+      # Read-only kubeconfig + client certs so the k8s client can load config.
+      # Container runs as root, so the target is /root/.kube.
+      - "${HOME}/.kube:/root/.kube:ro"
