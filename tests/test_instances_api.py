@@ -45,12 +45,20 @@ class _FakeClient:
     the route tests entirely cluster-free.
     """
 
-    def __init__(self, *, created: dict | None = None, fetched: dict | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        created: dict | None = None,
+        fetched: dict | None = None,
+        listed: list[dict] | None = None,
+    ) -> None:
         self._created = created if created is not None else PENDING_CR
         self._fetched = fetched if fetched is not None else PENDING_CR
+        self._listed = listed if listed is not None else []
         self.ensured_namespaces: list[str] = []
         self.create_calls: list[tuple[str, dict]] = []
         self.get_calls: list[tuple[str, str]] = []
+        self.list_selectors: list[str] = []
         self.create_exception: Exception | None = None
         self.get_exception: Exception | None = None
 
@@ -68,6 +76,10 @@ class _FakeClient:
         if self.get_exception is not None:
             raise self.get_exception
         return self._fetched
+
+    def list_mariadb(self, label_selector: str) -> list[dict]:
+        self.list_selectors.append(label_selector)
+        return self._listed
 
 
 @pytest.fixture
@@ -279,3 +291,138 @@ def test_get_without_token_is_rejected_with_structured_401() -> None:
     assert response.status_code == 401
     assert response.headers["WWW-Authenticate"] == "Bearer"
     assert response.json()["code"] == "unauthorized"
+
+
+# --- GET /instances ----------------------------------------------------------
+
+# The label keys the list endpoint selects on, matching what create stamps.
+_MANAGED_BY = "app.kubernetes.io/managed-by=maestro"
+_TENANT_LABEL = "maestro/tenant"
+
+
+def _listed_cr(tenant: str, name: str, cr: dict) -> dict:
+    """Build a CR as the list call returns it: labels + metadata + status.
+
+    A listed resource carries the sanitized tenant label, its name, and its
+    namespace on ``metadata`` — the list endpoint derives each instance's
+    identity from these rather than from any caller input.
+    """
+    return {
+        "metadata": {
+            "name": name,
+            "namespace": f"tenant-{tenant}",
+            "labels": {"app.kubernetes.io/managed-by": "maestro", _TENANT_LABEL: tenant},
+        },
+        **cr,
+    }
+
+
+def _override_client(fake: _FakeClient) -> None:
+    """Point the route's client dependency at ``fake`` for one test."""
+    app.dependency_overrides[get_client] = lambda: fake
+
+
+def test_list_unfiltered_returns_200_with_mapped_instances(configured_token: str) -> None:
+    """An unfiltered list returns 200 with every managed instance mapped.
+
+    The selector must constrain to managed-by only (no tenant clause), and each
+    returned resource maps to the envelope's per-instance shape.
+    """
+    fake = _FakeClient(
+        listed=[
+            _listed_cr("acme", "db1", PENDING_CR),
+            _listed_cr("beta", "db2", READY_CR),
+        ]
+    )
+    _override_client(fake)
+    try:
+        response = client.get("/instances", headers=AUTH_HEADER)
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "instances": [
+            {
+                "id": "acme/db1",
+                "tenant_id": "acme",
+                "name": "db1",
+                "namespace": "tenant-acme",
+                "status": "Pending",
+            },
+            {
+                "id": "beta/db2",
+                "tenant_id": "beta",
+                "name": "db2",
+                "namespace": "tenant-beta",
+                "status": "Ready",
+            },
+        ]
+    }
+    assert fake.list_selectors == [_MANAGED_BY]
+
+
+def test_list_filtered_by_tenant_appends_sanitized_label(configured_token: str) -> None:
+    """``?tenant_id=acme`` narrows the result and the selector carries the label."""
+    fake = _FakeClient(listed=[_listed_cr("acme", "db1", PENDING_CR)])
+    _override_client(fake)
+    try:
+        response = client.get("/instances", params={"tenant_id": "acme"}, headers=AUTH_HEADER)
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+    assert response.status_code == 200
+    assert [i["id"] for i in response.json()["instances"]] == ["acme/db1"]
+    assert fake.list_selectors == [f"{_MANAGED_BY},{_TENANT_LABEL}=acme"]
+
+
+def test_list_empty_result_returns_200_with_empty_envelope(configured_token: str) -> None:
+    """A tenant with no matches returns 200 and an empty instances list, not 404."""
+    fake = _FakeClient(listed=[])
+    _override_client(fake)
+    try:
+        response = client.get("/instances", params={"tenant_id": "never-used"}, headers=AUTH_HEADER)
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+    assert response.status_code == 200
+    assert response.json() == {"instances": []}
+
+
+def test_list_unsanitizable_tenant_filter_is_structured_422(configured_token: str) -> None:
+    """A ``tenant_id`` that sanitizes to nothing yields a structured 422.
+
+    Underscores are rewritten to hyphens and then trimmed from the ends, so a
+    value made only of underscores sanitizes to the empty string — it can't form
+    a valid label. The list must reject it the same way create/get reject a bad
+    tenant id — before ever calling the cluster.
+    """
+    fake = _FakeClient()
+    _override_client(fake)
+    try:
+        response = client.get("/instances", params={"tenant_id": "___"}, headers=AUTH_HEADER)
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+    assert response.status_code == 422
+    assert set(response.json()) == {"code", "message"}
+    assert fake.list_selectors == []
+
+
+def test_list_without_token_is_rejected_with_structured_401() -> None:
+    """A list with no token is rejected with the structured 401 body + header.
+
+    The client is never touched: the gate rejects the request before the handler
+    runs, so no cluster read happens for an unauthenticated caller.
+    """
+    fake = _FakeClient()
+    _override_client(fake)
+    try:
+        response = client.get("/instances")
+    finally:
+        app.dependency_overrides.pop(get_client, None)
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert response.json()["code"] == "unauthorized"
+    assert fake.list_selectors == []

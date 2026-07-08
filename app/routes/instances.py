@@ -1,9 +1,11 @@
 """HTTP routes for provisioning and observing MariaDB instances.
 
-Two endpoints live here, both behind the Bearer token gate:
+Three endpoints live here, all behind the Bearer token gate:
 
 - ``POST /instances`` creates a new instance for a tenant and returns its
   initial representation.
+- ``GET /instances`` lists instances live from the cluster, optionally filtered
+  to a single tenant.
 - ``GET /instances/{tenant_id}/{name}`` reads a single instance's current state
   live from the cluster.
 
@@ -17,9 +19,9 @@ from fastapi import APIRouter, Depends, status
 
 from app.auth import require_token
 from app.errors import ERROR_RESPONSES
-from app.instances import create_instance, get_instance
+from app.instances import create_instance, get_instance, list_instances
 from app.k8s import MariaDBClient
-from app.schemas import CreateInstanceRequest, InstanceResponse
+from app.schemas import CreateInstanceRequest, InstanceListResponse, InstanceResponse
 
 
 def get_client() -> MariaDBClient:
@@ -59,6 +61,25 @@ def create(
     spec, surfaces as a structured 422.
     """
     return create_instance(client, request)
+
+
+@router.get("")
+def list_(
+    tenant_id: str | None = None,
+    client: MariaDBClient = Depends(get_client),
+) -> InstanceListResponse:
+    """List instances live from the cluster, optionally filtered to a tenant.
+
+    Without a query parameter this returns every maestro-managed instance across
+    all tenants; passing ``?tenant_id=<t>`` narrows the result to that tenant via
+    a label selector. A tenant that has no instances (or was never seen) yields an
+    empty list, not a 404; a ``tenant_id`` that can't form a valid label surfaces
+    as a structured 422. The results are wrapped in an envelope object so sibling
+    fields can be added later without breaking callers. This shares the mount path
+    with the ``POST`` handler above; the two coexist because they differ by HTTP
+    method.
+    """
+    return InstanceListResponse(instances=list_instances(client, tenant_id))
 
 
 @router.get("/{tenant_id}/{name}")

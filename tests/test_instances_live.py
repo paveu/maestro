@@ -112,6 +112,19 @@ def test_provision_and_observe_ready_through_the_api(configured_token: str) -> N
         # confirms the API actually created it where it claimed to.
         k8s.get_mariadb(namespace, _INSTANCE_NAME)
 
+        # The instance must also show up in a tenant-filtered list against the
+        # real operator — proving the list endpoint's label selector matches the
+        # label create stamped. Done here, while the instance still exists and
+        # before the finally-block cleanup deletes it.
+        list_response = client.get(
+            "/instances",
+            params={"tenant_id": _TENANT_ID},
+            headers=_AUTH_HEADER,
+        )
+        assert list_response.status_code == 200, list_response.text
+        listed_ids = [instance["id"] for instance in list_response.json()["instances"]]
+        assert f"{_TENANT_ID}/{_INSTANCE_NAME}" in listed_ids
+
         # Poll the status until Ready, remembering whether we ever saw a non-Ready
         # state. A cold cluster starts non-Ready and flips to Ready only once the
         # operator's Ready condition is genuinely True.
