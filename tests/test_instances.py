@@ -10,6 +10,7 @@ change.
 import pytest
 from fastapi import HTTPException
 from kubernetes.client.rest import ApiException
+from pydantic import ValidationError
 
 from app.instances import (
     MANAGED_BY_LABEL,
@@ -24,7 +25,12 @@ from app.instances import (
     status_from_cr,
     tenant_label_value,
 )
-from app.schemas import CreateInstanceRequest, InstanceSpec, InstanceStatus
+from app.schemas import (
+    CreateInstanceRequest,
+    InstanceSpec,
+    InstanceStatus,
+    UpdateInstanceRequest,
+)
 
 
 class _FakeClient:
@@ -406,3 +412,85 @@ def _make_client_with_core_api(monkeypatch: pytest.MonkeyPatch, core_api: object
     monkeypatch.setattr(k8s.client, "CustomObjectsApi", lambda: object())
     monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: core_api)
     return k8s.MariaDBClient()
+
+
+def _make_client_with_custom_objects_api(monkeypatch: pytest.MonkeyPatch, custom_api: object):
+    """Build a ``MariaDBClient`` without touching a cluster, with a fake objects API.
+
+    Like ``_make_client_with_core_api`` but injects a fake ``CustomObjectsApi``,
+    so a test can drive the ``MariaDB`` primitives (create/get/patch/…) without a
+    live cluster and assert on how the underlying Kubernetes call was made.
+    """
+    from app import k8s
+
+    monkeypatch.setattr(k8s, "load_cluster_config", lambda: None)
+    monkeypatch.setattr(k8s.client, "CustomObjectsApi", lambda: custom_api)
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: object())
+    return k8s.MariaDBClient()
+
+
+# --- patch_mariadb client primitive -------------------------------------------
+
+
+def test_patch_mariadb_forwards_body_and_returns_patched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The primitive forwards the merge-patch body and returns the patched resource."""
+    calls: list[dict] = []
+    patched = {"spec": {"replicas": 3}}
+
+    class _FakeCustomApi:
+        def patch_namespaced_custom_object(self, **kwargs: object) -> dict:
+            calls.append(kwargs)
+            return patched
+
+    client = _make_client_with_custom_objects_api(monkeypatch, _FakeCustomApi())
+
+    result = client.patch_mariadb("tenant-acme", "db1", {"spec": {"replicas": 3}})
+
+    assert result is patched
+    (call,) = calls
+    assert call["namespace"] == "tenant-acme"
+    assert call["name"] == "db1"
+    assert call["body"] == {"spec": {"replicas": 3}}
+
+
+def test_patch_mariadb_propagates_api_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A not-found (or any) ``ApiException`` propagates unchanged for the error layer."""
+
+    class _FakeCustomApi:
+        def patch_namespaced_custom_object(self, **kwargs: object) -> dict:
+            raise ApiException(status=404, reason="NotFound")
+
+    client = _make_client_with_custom_objects_api(monkeypatch, _FakeCustomApi())
+
+    with pytest.raises(ApiException) as exc_info:
+        client.patch_mariadb("tenant-acme", "missing", {"spec": {"replicas": 2}})
+    assert exc_info.value.status == 404
+
+
+# --- UpdateInstanceRequest schema ---------------------------------------------
+
+
+def test_update_spec_omitted_fields_are_unset() -> None:
+    """A field the caller omits is absent from ``model_fields_set`` (not defaulted)."""
+    req = UpdateInstanceRequest(spec={"replicas": 3})
+
+    assert req.spec.replicas == 3
+    # Only ``replicas`` was supplied, so the service can tell it apart from a
+    # field the caller never mentioned.
+    assert req.spec.model_fields_set == {"replicas"}
+    assert "storage_size" not in req.spec.model_fields_set
+
+
+def test_update_spec_empty_sets_nothing() -> None:
+    """An empty spec leaves every field unset, so the service sees no change asked."""
+    req = UpdateInstanceRequest(spec={})
+
+    assert req.spec.model_fields_set == set()
+    assert req.spec.replicas is None
+    assert req.spec.storage_size is None
+
+
+def test_update_spec_rejects_out_of_range_replicas() -> None:
+    """The same 1–5 replicas bound as on create is enforced on update."""
+    with pytest.raises(ValidationError):
+        UpdateInstanceRequest(spec={"replicas": 6})

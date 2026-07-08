@@ -153,3 +153,27 @@ class MariaDBClient:
             name=name,
             _request_timeout=self._request_timeout,
         )
+
+    def patch_mariadb(self, namespace: str, name: str, body: dict) -> dict:
+        """Apply a partial change to an existing ``MariaDB`` resource.
+
+        ``body`` is a partial resource dict carrying only the fields to change
+        (for example ``{"spec": {"replicas": 3}}``). The Kubernetes client sends a
+        plain dict as a JSON merge-patch, so only the keys present in ``body`` are
+        merged into the existing resource — every other field is left untouched,
+        and no prior read of the resource is needed.
+
+        Like the other primitives here, an ``ApiException`` is left to propagate:
+        patching a name that does not exist surfaces as a 404 from the API server,
+        which the application's error handling turns into a proper response.
+        Returns the patched resource dict as the API server reports it back.
+        """
+        return self._api.patch_namespaced_custom_object(
+            group=GROUP,
+            version=VERSION,
+            namespace=namespace,
+            plural=PLURAL,
+            name=name,
+            body=body,
+            _request_timeout=self._request_timeout,
+        )

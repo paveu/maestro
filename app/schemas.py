@@ -72,6 +72,45 @@ class CreateInstanceRequest(BaseModel):
     spec: InstanceSpec = Field(default_factory=InstanceSpec)
 
 
+class UpdateInstanceSpec(BaseModel):
+    """The subset of spec fields a caller may change on an existing instance.
+
+    Unlike ``InstanceSpec`` (used when creating an instance), every field here is
+    optional and has no default. That difference is deliberate: on create, an
+    omitted field means "use the default value", but on update an omitted field
+    must mean "leave this field exactly as it is". Giving these fields defaults
+    would erase that distinction — the service could not tell a field the caller
+    left out from one they explicitly set — so a partial update would silently
+    overwrite fields the caller never mentioned. The service reads which fields
+    were actually supplied via Pydantic's ``model_fields_set`` and patches only
+    those.
+
+    ``storage_size`` is accepted here so a caller who sends it gets a clear,
+    explicit rejection from the service layer rather than having the field
+    silently ignored; changing a running database's disk size is not currently
+    supported (see the service layer for why).
+    """
+
+    # How many database replicas the operator should run. Same bounds as on
+    # create; ``None`` (the default) means "the caller did not ask to change it".
+    replicas: int | None = Field(default=None, ge=1, le=5)
+
+    # Requested disk size. Accepted by the schema but rejected by the service
+    # layer, so the caller learns it is unsupported instead of it being dropped.
+    storage_size: str | None = Field(default=None)
+
+
+class UpdateInstanceRequest(BaseModel):
+    """The body a caller sends to ``PATCH /instances/{tenant_id}/{name}``.
+
+    The instance's identity (``tenant_id`` and ``name``) travels in the URL path,
+    not the body, so this model carries only the partial spec to apply. The
+    caller supplies just the fields they want changed.
+    """
+
+    spec: UpdateInstanceSpec
+
+
 class InstanceResponse(BaseModel):
     """What the API returns to describe a single instance.
 
