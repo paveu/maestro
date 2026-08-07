@@ -21,3 +21,6 @@ venv/
 .env.*
 # ...but keep the committed template.
 !.env.example
+
+# Docs (local-only, not committed)
+docs/

@@ -1,0 +1,155 @@
+{
+  "_type": "export",
+  "__export_format": 4,
+  "__export_date": "2026-07-08T00:00:00.000Z",
+  "__export_source": "maestro-mariadb-api",
+  "resources": [
+    {
+      "_id": "wrk_maestro",
+      "_type": "workspace",
+      "parentId": null,
+      "name": "MariaDB Provisioning API",
+      "description": "Authorized, audited HTTP API that provisions MariaDB instances in Kubernetes via the MariaDB Operator. All /instances routes require a Bearer token; /healthz and /docs are open.",
+      "scope": "collection"
+    },
+    {
+      "_id": "env_base",
+      "_type": "environment",
+      "parentId": "wrk_maestro",
+      "name": "Base Environment",
+      "data": {
+        "token": "<paste MARIADB_API_TOKEN from .env>"
+      },
+      "dataPropertyOrder": {
+        "&": [
+          "token"
+        ]
+      },
+      "metaSortKey": 1
+    },
+    {
+      "_id": "req_healthz",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Health check (GET /healthz)",
+      "description": "Liveness probe. Always 200 if the process is up; cluster_reachable reflects whether the app can talk to the cluster. No auth required.",
+      "method": "GET",
+      "url": "http://localhost:18800/healthz",
+      "headers": [],
+      "authentication": {},
+      "metaSortKey": -100
+    },
+    {
+      "_id": "req_create",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Create instance (POST /instances)",
+      "description": "Provision a MariaDB instance for a tenant. 201 on success, 409 if (tenant_id, name) already exists, 422 on invalid tenant id or spec.",
+      "method": "POST",
+      "url": "http://localhost:18800/instances",
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"name\": \"demo\",\n  \"tenant_id\": \"acme\",\n  \"spec\": {\n    \"storage_size\": \"1Gi\",\n    \"replicas\": 1\n  }\n}"
+      },
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.token }}"
+      },
+      "metaSortKey": -90
+    },
+    {
+      "_id": "req_list",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "List instances (GET /instances)",
+      "description": "List instances live from the cluster. Optional ?tenant_id filter (enabled by default here). Remove/disable the query param to list across all tenants.",
+      "method": "GET",
+      "url": "http://localhost:18800/instances",
+      "parameters": [
+        {
+          "name": "tenant_id",
+          "value": "acme",
+          "disabled": false
+        }
+      ],
+      "headers": [],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.token }}"
+      },
+      "metaSortKey": -80
+    },
+    {
+      "_id": "req_read",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Get instance (GET /instances/{tenant_id}/{name})",
+      "description": "Read a single instance's live status from the cluster. 404 if it does not exist.",
+      "method": "GET",
+      "url": "http://localhost:18800/instances/acme/demo",
+      "headers": [],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.token }}"
+      },
+      "metaSortKey": -70
+    },
+    {
+      "_id": "req_update",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Update instance (PATCH /instances/{tenant_id}/{name})",
+      "description": "Partial spec update. Only replicas is changeable. An empty spec or one that only sets storage_size returns 422; 404 if the instance does not exist.",
+      "method": "PATCH",
+      "url": "http://localhost:18800/instances/acme/demo",
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"spec\": {\n    \"replicas\": 2\n  }\n}"
+      },
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.token }}"
+      },
+      "metaSortKey": -60
+    },
+    {
+      "_id": "req_delete",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Delete instance (DELETE /instances/{tenant_id}/{name})",
+      "description": "Delete the instance's MariaDB CR. 204 No Content on success, 404 if it does not exist.",
+      "method": "DELETE",
+      "url": "http://localhost:18800/instances/acme/demo",
+      "headers": [],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.token }}"
+      },
+      "metaSortKey": -50
+    },
+    {
+      "_id": "req_noauth",
+      "_type": "request",
+      "parentId": "wrk_maestro",
+      "name": "Auth check — no token (expect 401)",
+      "description": "Same as Get instance but without the Bearer token, to confirm the gate fails closed with a structured 401.",
+      "method": "GET",
+      "url": "http://localhost:18800/instances/acme/demo",
+      "headers": [],
+      "authentication": {},
+      "metaSortKey": -40
+    }
+  ]
+}
