@@ -261,6 +261,9 @@ def test_repeated_create_is_safe_against_a_real_operator(configured_token: str) 
     namespace = namespace_for_tenant(_TENANT_ID)
     k8s = MariaDBClient()
     _delete_ignoring_missing(k8s, namespace, _RETRY_INSTANCE_NAME)
+    # A leftover from an earlier run may still be finishing its deletion; while it
+    # exists the first create would be answered as "being deleted", not 201.
+    _wait_until_gone(k8s, namespace, _RETRY_INSTANCE_NAME)
     request = {"name": _RETRY_INSTANCE_NAME, "tenant_id": _TENANT_ID}
 
     try:
@@ -294,3 +297,17 @@ def _delete_ignoring_missing(k8s: MariaDBClient, namespace: str, name: str) -> N
     except ApiException as exc:
         if exc.status != 404:
             raise
+
+
+def _wait_until_gone(k8s: MariaDBClient, namespace: str, name: str) -> None:
+    """Poll until a MariaDB resource no longer exists, failing after the Ready timeout."""
+    deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            k8s.get_mariadb(namespace, name)
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+        time.sleep(_POLL_INTERVAL_SECONDS)
+    pytest.fail(f"{namespace}/{name} was still present after {_READY_TIMEOUT_SECONDS}s")

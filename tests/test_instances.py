@@ -295,17 +295,39 @@ def test_create_instance_existing_with_different_config_is_409(change, field: st
     assert field in exc_info.value.detail
 
 
-def test_create_instance_conflict_then_vanished_reraises_original_conflict() -> None:
-    """If the instance is deleted between the conflict and the read, the 409 stands."""
+def test_create_instance_existing_being_deleted_is_409_not_success() -> None:
+    """An identical instance that is being deleted is not returned as a success.
+
+    It still blocks the name, but it is about to disappear, so reporting it (maybe
+    even as Ready) would tell the caller they have an instance they won't have.
+    """
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    existing = _existing_cr(req, ready=True)
+    existing["metadata"]["deletionTimestamp"] = "2026-12-03T12:00:00Z"
+    client = _FakeClient(fetched=existing)
+    client.create_exception = _conflict()
+
+    with pytest.raises(HTTPException) as exc_info:
+        create_instance(client, req)
+    assert exc_info.value.status_code == 409
+    assert "being deleted" in exc_info.value.detail
+
+
+def test_create_instance_conflict_then_vanished_is_retryable_409() -> None:
+    """If the instance is deleted between the conflict and the read, the caller gets a 409.
+
+    The message says the instance was being removed and the request can be
+    retried; the create itself is never attempted a second time.
+    """
     req = CreateInstanceRequest(name="db1", tenant_id="acme")
     client = _FakeClient()
-    original = _conflict()
-    client.create_exception = original
+    client.create_exception = _conflict()
     client.get_exception = ApiException(status=404, reason="NotFound")
 
-    with pytest.raises(ApiException) as exc_info:
+    with pytest.raises(HTTPException) as exc_info:
         create_instance(client, req)
-    assert exc_info.value is original
+    assert exc_info.value.status_code == 409
+    assert "retry" in exc_info.value.detail
     # Only one create attempt: we never try to recreate a just-deleted instance.
     assert len(client.create_calls) == 1
 

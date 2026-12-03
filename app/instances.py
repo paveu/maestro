@@ -284,8 +284,8 @@ def create_instance(client: object, req: CreateInstanceRequest) -> tuple[Instanc
     ``False``. If it differs, someone asked for a different instance under a
     taken name, which is a genuine conflict and becomes a 409 that says so. If
     the resource disappears between the conflict and our read (deleted in the
-    meantime), the original conflict is raised again rather than creating the
-    instance a second time.
+    meantime), or still exists but is being deleted, the caller gets a 409 asking
+    them to retry, rather than us creating the instance a second time.
 
     The client is passed in rather than constructed here so tests can supply a
     mock.
@@ -303,8 +303,32 @@ def create_instance(client: object, req: CreateInstanceRequest) -> tuple[Instanc
             existing = client.get_mariadb(namespace, req.name)
         except ApiException as read_error:
             if read_error.status == 404:
-                raise conflict from None
+                # The instance was deleted between our create and this read. We
+                # do not try the create again (that could bring back an instance
+                # someone just removed); the caller can simply retry.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"instance '{req.name}' for tenant '{req.tenant_id}' was being "
+                        "removed while this request ran; retry the request."
+                    ),
+                ) from None
             raise
+
+        # Kubernetes keeps a resource visible while it is being deleted (its
+        # cleanup hooks, called finalizers, are still running), and the name stays
+        # taken until it is fully gone. Such an instance is about to disappear, so
+        # answering "here is your instance" would be wrong even if every field
+        # matches: tell the caller to retry once the deletion has finished.
+        if _field(existing, "metadata", "deletionTimestamp") is not None:
+            logger.info("Refused create of %s/%s: instance is being deleted", namespace, req.name)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"instance '{req.name}' for tenant '{req.tenant_id}' is being deleted; "
+                    "retry once it is gone."
+                ),
+            ) from None
 
         differences = differing_fields(existing, desired)
         if differences:

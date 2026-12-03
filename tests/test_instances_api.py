@@ -54,7 +54,7 @@ class _FakeClient:
         patched: dict | None = None,
     ) -> None:
         self._created = created if created is not None else PENDING_CR
-        self._fetched = fetched if fetched is not None else PENDING_CR
+        self.fetched = fetched if fetched is not None else PENDING_CR
         self._listed = listed if listed is not None else []
         self._patched = patched if patched is not None else PENDING_CR
         self.ensured_namespaces: list[str] = []
@@ -81,7 +81,7 @@ class _FakeClient:
         self.get_calls.append((namespace, name))
         if self.get_exception is not None:
             raise self.get_exception
-        return self._fetched
+        return self.fetched
 
     def list_mariadb(self, label_selector: str) -> list[dict]:
         self.list_selectors.append(label_selector)
@@ -261,7 +261,7 @@ def test_create_retry_of_identical_request_returns_200_with_instance(
 ) -> None:
     """Retrying a create whose instance already exists as requested is a 200, not a 409."""
     fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
-    fake_client._fetched = _existing_cr()
+    fake_client.fetched = _existing_cr()
 
     response = client.post(
         "/instances",
@@ -285,7 +285,7 @@ def test_create_with_different_config_on_taken_name_is_structured_409(
     of their request clashes with the existing instance.
     """
     fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
-    fake_client._fetched = _existing_cr(storage_size="5Gi")
+    fake_client.fetched = _existing_cr(storage_size="5Gi")
 
     response = client.post(
         "/instances",
@@ -305,7 +305,7 @@ def test_create_retry_without_token_is_401_and_touches_nothing(
 ) -> None:
     """The retry path is still behind the auth gate."""
     fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
-    fake_client._fetched = _existing_cr()
+    fake_client.fetched = _existing_cr()
 
     response = client.post("/instances", json={"name": "db1", "tenant_id": "acme"})
 
