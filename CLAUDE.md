@@ -4,34 +4,43 @@ An HTTP API that provisions MariaDB instances in Kubernetes by creating `MariaDB
 
 ## Hard rules
 
-These are product invariants from the PRD, not style preferences — a diff that breaks one is wrong:
+These are product invariants from the PRD, not style preferences. A diff that breaks one is wrong:
 
-- **Auth on every route.** No valid static Bearer token → `401`, and nothing is touched in the cluster (FR-001).
+- **Auth on every route.** No valid static Bearer token: `401`, and nothing is touched in the cluster (FR-001).
 - **Never report a false `Ready`.** Instance status must be read live from the operator/cluster reconciliation, never from a stored guess (FR-003).
 - **Map errors, never leak them.** Raw Kubernetes API errors are translated into the single structured error contract (FR-007); do not pass them through.
-- **No orphans, no duplicates.** A failed or retried create leaves exactly one instance or none.
-- The real entrypoint is `app.main:app` (planned). The scaffold stub `main.py` at the root is not it — do not build on it.
+- **No orphans, no duplicates.** A failed or retried create leaves exactly one instance or none. An identical retry of `POST /instances` returns the existing instance with `200`.
+- **No planning IDs in code.** Comments and docstrings never reference F-xx, S-xx, FR-xxx or phase numbers; write them for a newcomer (see @context/foundation/lessons.md).
 
 ## Project structure
 
-- `app/` — FastAPI application _(planned; not yet created)_. Place routes, schemas, and the Kubernetes client wrapper here.
-- `tests/` — test suite _(planned)_.
-- `context/foundation/`: PRD, roadmap, tech-stack decision, lessons. Read-only source of truth. `context/changes/` holds in-flight changes (frame, plan, reviews), `context/archive/` the finished ones.
+- `app/`: FastAPI application. `main.py` (app + exception handlers, entrypoint `app.main:app`), `routes/instances.py` (the five instance routes), `instances.py` (service layer), `k8s.py` (Kubernetes client wrapper), `schemas.py`, `errors.py`, `auth.py`, `config.py`.
+- `tests/`: cluster-free unit and API tests (mocked client) plus `test_instances_live.py`, which runs against a real cluster and skips itself when none is reachable.
+- `context/foundation/`: PRD, roadmap, tech-stack decision, lessons. Read-only source of truth.
+- `context/changes/`: in-flight changes, one folder each (frame, plan, reviews). `context/archive/`: finished changes.
 
 ## Commands
 
-- `uv sync` — install/refresh the environment from @pyproject.toml.
-- `uv add <pkg>` — add a dependency (never hand-edit `pyproject.toml` deps).
-- `uv run uvicorn app.main:app --reload` — run the API; OpenAPI docs at `/docs`.
-- `uv run pytest` — tests _(planned)_.
-- `uv run ruff check .` — lint _(planned)_.
+All everyday commands go through the `Makefile` (`make help` lists them):
 
-Requires a local cluster (`kind`/`k3d`) with the MariaDB Operator installed via Helm — see @README.md § Running locally.
+- `make sync`: install/refresh the environment (`uv sync`). Add dependencies with `uv add <pkg>`, never by hand-editing `pyproject.toml`.
+- `make test`: pytest suite (the live tests skip without a cluster).
+- `make lint`: ruff.
+- `make cluster-up` / `make cluster-down` / `make cluster-status`: local kind cluster with the MariaDB Operator (slow, one-time).
+- `make start` / `make stop` / `make logs`: API container on <http://localhost:18800> (`/docs`, `/healthz`).
+
+Running the API needs `.env` with `MARIADB_API_TOKEN` (see `.env.example`) and a reachable cluster, see @README.md section "Running locally".
+
+## Workflow
+
+Each change goes through the core skills in `.claude/skills/` (see its README): `/core-new` -> `/core-research` or `/core-frame` -> `/core-plan` -> `/core-plan-review` -> `/core-implement` (phase by phase, manual gate, commit per phase) -> `/core-impl-review` -> `/core-archive`. The `## Progress` section of each `plan.md` is the single source of execution state.
+
+A hook in `.claude/settings.json` runs `ruff format` and `ruff check --fix` on every edited Python file.
 
 ## Testing
 
-pytest, tests under `tests/`. The proof-of-life flow is `POST /instances` → poll `GET /instances/{id}` for Pending → Ready → `DELETE`. Prefer testing against a real local cluster over mocking the operator away.
+pytest, tests under `tests/`. The proof-of-life flow is `POST /instances`, then poll `GET /instances/{tenant_id}/{name}` for Pending -> Ready, then `DELETE`. Prefer testing against a real local cluster over mocking the operator away; keep the cluster-free tests for every path that does not need one.
 
 ## Commit & PR
 
-No commit history yet — convention is to be defined; keep messages imperative and scoped. CI (GitHub Actions) runs tests + lint on pull requests only; there is no deploy step. A green check means tested, not shipped.
+Conventional Commits scoped by change id, one plain sentence: `feat(<change-id>): <what> (p<N>)` for a plan phase, `fix(<change-id>): address implementation review findings` for review fixes. Stage files by name, never `git add -A`. CI (GitHub Actions) runs lint and tests on pull requests only; there is no deploy step. A green check means tested, not shipped.
