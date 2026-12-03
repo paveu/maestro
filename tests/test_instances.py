@@ -19,8 +19,10 @@ from app.instances import (
     build_mariadb_body,
     create_instance,
     delete_instance,
+    differing_fields,
     get_instance,
     list_instances,
+    matches_request,
     namespace_for_tenant,
     status_from_cr,
     tenant_label_value,
@@ -222,8 +224,10 @@ def test_create_instance_ensures_namespace_then_creates() -> None:
     client = _FakeClient(created={"status": {"conditions": [{"type": "Ready", "status": "True"}]}})
     req = CreateInstanceRequest(name="db1", tenant_id="acme")
 
-    result = create_instance(client, req)
+    result, created = create_instance(client, req)
 
+    assert created is True
+    assert client.get_calls == []
     assert client.ensured_namespaces == ["tenant-acme"]
     ((namespace, body),) = client.create_calls
     assert namespace == "tenant-acme"
@@ -235,15 +239,125 @@ def test_create_instance_ensures_namespace_then_creates() -> None:
     assert result.status == InstanceStatus.ready
 
 
-def test_create_instance_propagates_conflict() -> None:
-    """A duplicate-name conflict from the operator flows out unchanged (→ 409)."""
-    client = _FakeClient()
-    client.create_exception = ApiException(status=409, reason="AlreadyExists")
+def _existing_cr(req: CreateInstanceRequest, *, ready: bool = True) -> dict:
+    """The resource the cluster would hold after an earlier, identical create.
+
+    Starts from the body we would send and adds what the cluster itself fills in
+    (a namespace, operator-defaulted spec fields and a status), so a match has to
+    ignore those extra fields to pass.
+    """
+    cr = build_mariadb_body(req)
+    cr["metadata"]["namespace"] = "tenant-acme"
+    cr["spec"]["image"] = "mariadb:11"
+    cr["spec"]["storage"]["storageClassName"] = "standard"
+    cr["status"] = {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}
+    return cr
+
+
+def _conflict() -> ApiException:
+    return ApiException(status=409, reason="AlreadyExists")
+
+
+def test_create_instance_repeat_of_identical_request_returns_existing() -> None:
+    """A retried identical create is a success that reports nothing was created."""
     req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    client = _FakeClient(fetched=_existing_cr(req, ready=False))
+    client.create_exception = _conflict()
+
+    result, created = create_instance(client, req)
+
+    assert created is False
+    assert client.get_calls == [("tenant-acme", "db1")]
+    assert result.id == "acme/db1"
+    # The status is read from the existing resource, not assumed.
+    assert result.status == InstanceStatus.pending
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        (lambda cr: cr["spec"].update(replicas=3), "replicas"),
+        (lambda cr: cr["spec"]["storage"].update(size="5Gi"), "storage size"),
+        (lambda cr: cr["metadata"]["labels"].update({TENANT_LABEL: "other"}), "tenant label"),
+    ],
+)
+def test_create_instance_existing_with_different_config_is_409(change, field: str) -> None:
+    """A taken name holding a different instance is a real conflict that names the field."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    existing = _existing_cr(req)
+    change(existing)
+    client = _FakeClient(fetched=existing)
+    client.create_exception = _conflict()
+
+    with pytest.raises(HTTPException) as exc_info:
+        create_instance(client, req)
+    assert exc_info.value.status_code == 409
+    assert field in exc_info.value.detail
+
+
+def test_create_instance_conflict_then_vanished_reraises_original_conflict() -> None:
+    """If the instance is deleted between the conflict and the read, the 409 stands."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    client = _FakeClient()
+    original = _conflict()
+    client.create_exception = original
+    client.get_exception = ApiException(status=404, reason="NotFound")
 
     with pytest.raises(ApiException) as exc_info:
         create_instance(client, req)
-    assert exc_info.value.status == 409
+    assert exc_info.value is original
+    # Only one create attempt: we never try to recreate a just-deleted instance.
+    assert len(client.create_calls) == 1
+
+
+def test_create_instance_non_conflict_error_propagates_without_read() -> None:
+    """Any other create failure flows out unchanged and triggers no read."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    client = _FakeClient()
+    client.create_exception = ApiException(status=500, reason="InternalError")
+
+    with pytest.raises(ApiException) as exc_info:
+        create_instance(client, req)
+    assert exc_info.value.status == 500
+    assert client.get_calls == []
+
+
+def test_create_instance_read_error_after_conflict_propagates() -> None:
+    """A failure reading the existing instance (other than not-found) flows out."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    client = _FakeClient()
+    client.create_exception = _conflict()
+    client.get_exception = ApiException(status=503, reason="Unavailable")
+
+    with pytest.raises(ApiException) as exc_info:
+        create_instance(client, req)
+    assert exc_info.value.status == 503
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        {},
+        {"metadata": None, "spec": None},
+        {"metadata": {"labels": None}, "spec": {"storage": None}},
+        {"metadata": "not-a-dict", "spec": ["not", "a", "dict"]},
+    ],
+)
+def test_matches_request_malformed_existing_is_no_match(existing: dict) -> None:
+    """A malformed existing resource is "not a match" and never raises."""
+    desired = build_mariadb_body(CreateInstanceRequest(name="db1", tenant_id="acme"))
+
+    assert matches_request(existing, desired) is False
+    assert differing_fields(existing, desired)
+
+
+def test_matches_request_ignores_root_password_flag() -> None:
+    """The constant root-password flag is not compared, so a rewrite cannot block retries."""
+    req = CreateInstanceRequest(name="db1", tenant_id="acme")
+    existing = _existing_cr(req)
+    existing["spec"]["rootEmptyPassword"] = False
+
+    assert matches_request(existing, build_mariadb_body(req)) is True
 
 
 def test_get_instance_reads_and_maps_status() -> None:

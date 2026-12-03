@@ -76,7 +76,8 @@ def create(
     conflict; a tenant id that can't form a valid namespace name, or an invalid
     spec, surfaces as a structured 422.
     """
-    return create_instance(client, request)
+    instance, _created = create_instance(client, request)
+    return instance
 
 
 @router.get("")

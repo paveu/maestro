@@ -8,9 +8,11 @@ logic here — away from both FastAPI and the Kubernetes client details — lets
 be unit-tested without a running cluster.
 """
 
+import logging
 import re
 
 from fastapi import HTTPException
+from kubernetes.client.rest import ApiException
 
 from app.config import get_settings
 from app.schemas import (
@@ -30,6 +32,8 @@ MANAGED_BY_VALUE = "maestro"
 # on this label to show a tenant only their own instances, so it is stamped on
 # every instance from the start.
 TENANT_LABEL = "maestro/tenant"
+
+logger = logging.getLogger(__name__)
 
 # The longest a Kubernetes namespace name (a DNS-1123 label) may be.
 _MAX_LABEL_LENGTH = 63
@@ -215,20 +219,115 @@ def _condition_signals_failure(condition: dict) -> bool:
     return "failed" in text or "error" in text
 
 
-def create_instance(client: object, req: CreateInstanceRequest) -> InstanceResponse:
-    """Provision a new instance: ensure the namespace, then create the resource.
+def _field(resource: object, *path: str) -> object:
+    """Read a nested value from a resource dict, or ``None`` if any step is missing.
+
+    Resources read back from the cluster can have sections that are absent or
+    set to ``null``; walking the path defensively means a malformed resource is
+    simply "not a match" instead of a crash.
+    """
+    current = resource
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+# The parts of a ``MariaDB`` resource that this service itself sets on create,
+# as paths into the resource. Only these are compared when deciding whether an
+# existing resource is the one a request asks for. Fields the operator fills in
+# on its own are left out, and so is ``rootEmptyPassword``: we always set it to
+# the same value, so comparing it tells us nothing and would only risk a false
+# mismatch if the operator ever rewrote it.
+_COMPARED_FIELDS: dict[str, tuple[str, ...]] = {
+    "managed-by label": ("metadata", "labels", MANAGED_BY_LABEL),
+    "tenant label": ("metadata", "labels", TENANT_LABEL),
+    "replicas": ("spec", "replicas"),
+    "storage size": ("spec", "storage", "size"),
+}
+
+
+def differing_fields(existing: dict, desired: dict) -> list[str]:
+    """List the compared fields on which an existing resource differs from ``desired``.
+
+    ``desired`` is the body this service would send on create (see
+    ``build_mariadb_body``). An empty list means the existing resource is exactly
+    what the request asks for. A field missing on the existing resource counts
+    as different.
+    """
+    return [
+        label
+        for label, path in _COMPARED_FIELDS.items()
+        if _field(existing, *path) is None or _field(existing, *path) != _field(desired, *path)
+    ]
+
+
+def matches_request(existing: dict, desired: dict) -> bool:
+    """Return whether an existing resource is the one the create request asks for."""
+    return not differing_fields(existing, desired)
+
+
+def create_instance(client: object, req: CreateInstanceRequest) -> tuple[InstanceResponse, bool]:
+    """Provision an instance, treating a repeat of the same request as success.
 
     The tenant's namespace is created if it does not already exist, then the
-    ``MariaDB`` custom resource is created inside it. If an instance with the
-    same name already exists in that namespace the operator rejects the create
-    with a conflict, which flows out unchanged to become a structured 409. The
-    client is passed in rather than constructed here so tests can supply a mock.
+    ``MariaDB`` custom resource is created inside it. Returns the instance plus
+    ``True`` when this call created it.
+
+    A caller whose first request timed out on their side will often send the
+    same request again, even though the first one did create the instance. The
+    API server answers that second create with a conflict, because the name is
+    taken. Instead of passing the conflict on, we read the existing resource: if
+    it is exactly what this request asks for (same tenant, replicas and storage
+    size), the repeat is a success and we return the existing instance with
+    ``False``. If it differs, someone asked for a different instance under a
+    taken name, which is a genuine conflict and becomes a 409 that says so. If
+    the resource disappears between the conflict and our read (deleted in the
+    meantime), the original conflict is raised again rather than creating the
+    instance a second time.
+
+    The client is passed in rather than constructed here so tests can supply a
+    mock.
     """
     namespace = namespace_for_tenant(req.tenant_id)
     validate_instance_name(req.name)
     client.ensure_namespace(namespace)
-    created = client.create_mariadb(namespace, build_mariadb_body(req))
-    return _to_response(req.tenant_id, req.name, namespace, created)
+    desired = build_mariadb_body(req)
+    try:
+        created = client.create_mariadb(namespace, desired)
+    except ApiException as conflict:
+        if conflict.status != 409:
+            raise
+        try:
+            existing = client.get_mariadb(namespace, req.name)
+        except ApiException as read_error:
+            if read_error.status == 404:
+                raise conflict from None
+            raise
+
+        differences = differing_fields(existing, desired)
+        if differences:
+            logger.info(
+                "Refused create of %s/%s: an instance with that name exists with different %s",
+                namespace,
+                req.name,
+                ", ".join(differences),
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"instance '{req.name}' already exists for tenant '{req.tenant_id}' "
+                    f"with a different configuration ({', '.join(differences)})."
+                ),
+            ) from None
+
+        logger.info(
+            "Create of %s/%s repeated an earlier request; returning it", namespace, req.name
+        )
+        return _to_response(req.tenant_id, req.name, namespace, existing), False
+
+    return _to_response(req.tenant_id, req.name, namespace, created), True
 
 
 def get_instance(client: object, tenant_id: str, name: str) -> InstanceResponse:
