@@ -232,17 +232,60 @@ def test_create_invalid_name_is_422_and_never_calls_client(
     assert fake_client.create_calls == []
 
 
-def test_create_duplicate_name_surfaces_structured_409(
+def _existing_cr(name: str = "db1", *, storage_size: str = "1Gi") -> dict:
+    """The resource the cluster holds after an earlier create of ``name`` for ``acme``.
+
+    Mirrors what create sends (labels, replicas, storage size) plus a field the
+    operator fills in itself, so the retry path has to ignore extra fields.
+    """
+    return {
+        "metadata": {
+            "name": name,
+            "namespace": "tenant-acme",
+            "labels": {
+                "app.kubernetes.io/managed-by": "maestro",
+                "maestro/tenant": "acme",
+            },
+        },
+        "spec": {
+            "rootEmptyPassword": True,
+            "replicas": 1,
+            "storage": {"size": storage_size, "storageClassName": "standard"},
+        },
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+
+
+def test_create_retry_of_identical_request_returns_200_with_instance(
     configured_token: str, fake_client: _FakeClient
 ) -> None:
-    """A duplicate-name conflict from the operator becomes a structured 409.
+    """Retrying a create whose instance already exists as requested is a 200, not a 409."""
+    fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
+    fake_client._fetched = _existing_cr()
 
-    The mock client raises the 409 ``ApiException`` the operator would raise when
-    the resource name is already taken; the error contract surfaces it as a
-    structured 409 — this route now carries the operator-error-mapping coverage
-    that a temporary probe route used to.
+    response = client.post(
+        "/instances",
+        headers=AUTH_HEADER,
+        json={"name": "db1", "tenant_id": "acme"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == "acme/db1"
+    assert body["status"] == "Ready"
+    assert fake_client.get_calls == [("tenant-acme", "db1")]
+
+
+def test_create_with_different_config_on_taken_name_is_structured_409(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """A taken name holding a different instance is a structured 409 naming the field.
+
+    No raw Kubernetes detail is leaked; the message tells the caller which part
+    of their request clashes with the existing instance.
     """
     fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
+    fake_client._fetched = _existing_cr(storage_size="5Gi")
 
     response = client.post(
         "/instances",
@@ -251,8 +294,31 @@ def test_create_duplicate_name_surfaces_structured_409(
     )
 
     assert response.status_code == 409
-    assert set(response.json()) == {"code", "message"}
-    assert response.json()["code"] == "conflict"
+    payload = response.json()
+    assert set(payload) == {"code", "message"}
+    assert payload["code"] == "conflict"
+    assert "storage size" in payload["message"]
+
+
+def test_create_retry_without_token_is_401_and_touches_nothing(
+    configured_token: str, fake_client: _FakeClient
+) -> None:
+    """The retry path is still behind the auth gate."""
+    fake_client.create_exception = ApiException(status=409, reason="AlreadyExists")
+    fake_client._fetched = _existing_cr()
+
+    response = client.post("/instances", json={"name": "db1", "tenant_id": "acme"})
+
+    assert response.status_code == 401
+    assert fake_client.create_calls == []
+    assert fake_client.get_calls == []
+
+
+def test_openapi_documents_both_create_success_statuses() -> None:
+    """The published contract shows 201 (created) and 200 (identical retry)."""
+    responses = client.get("/openapi.json").json()["paths"]["/instances"]["post"]["responses"]
+
+    assert {"200", "201"} <= set(responses)
 
 
 # --- GET /instances/{tenant_id}/{name} ---------------------------------------

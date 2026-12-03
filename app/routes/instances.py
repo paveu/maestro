@@ -20,7 +20,7 @@ invalid tenant id, a duplicate name, a missing instance — flow out to the shar
 error contract, which turns it into the structured ``{"code", "message"}`` body.
 """
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 
 from app.auth import require_token
 from app.errors import ERROR_RESPONSES
@@ -63,20 +63,40 @@ router = APIRouter(
 )
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        status.HTTP_200_OK: {
+            "model": InstanceResponse,
+            "description": (
+                "An identical instance already existed (for example, this is a retry "
+                "of a request whose response was lost); it is returned unchanged."
+            ),
+        },
+    },
+)
 def create(
     request: CreateInstanceRequest,
+    response: Response,
     client: MariaDBClient = Depends(get_client),
 ) -> InstanceResponse:
-    """Provision a new instance for a tenant.
+    """Provision a new instance for a tenant. Safe to retry.
 
     Ensures the tenant's namespace exists, creates the ``MariaDB`` resource in
-    it, and returns the instance with its initial status. Creating an instance
-    whose ``(tenant_id, name)`` already exists surfaces as a structured 409
-    conflict; a tenant id that can't form a valid namespace name, or an invalid
-    spec, surfaces as a structured 422.
+    it, and returns the instance with its initial status (``201 Created``).
+
+    Sending the same request again is safe: if an instance with this
+    ``(tenant_id, name)`` already exists with the same replicas and storage size,
+    it is returned with ``200 OK`` and nothing new is created. This lets a caller
+    simply retry after a timeout. Only a request that asks for a *different*
+    configuration under a taken name is refused, with a structured 409 that names
+    the differing fields. A tenant id that can't form a valid namespace name, or
+    an invalid spec, surfaces as a structured 422.
     """
-    instance, _created = create_instance(client, request)
+    instance, created = create_instance(client, request)
+    if not created:
+        response.status_code = status.HTTP_200_OK
     return instance
 
 

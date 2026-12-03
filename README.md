@@ -12,7 +12,7 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 
 | Method | Route | Purpose |
 |---|---|---|
-| `POST` | `/instances` | Create a MariaDB instance from a name + minimal spec + `tenant_id`; provisions a `MariaDB` CR in the tenant's namespace. |
+| `POST` | `/instances` | Create a MariaDB instance from a name + minimal spec + `tenant_id`; provisions a `MariaDB` CR in the tenant's namespace. Safe to retry: `201` when created, `200` when an identical instance already exists. |
 | `GET` | `/instances/{tenant_id}/{name}` | Read a single instance's status, read **live** from operator/cluster reconciliation. |
 | `GET` | `/instances` | List instances (live from the cluster), optionally filtered by `tenant_id`. |
 | `PATCH` | `/instances/{tenant_id}/{name}` | Update an instance's spec (currently its replica count); applied as a merge-patch to the `MariaDB` CR. |
@@ -25,6 +25,7 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 - **Auth required.** Every route is gated by a static Bearer token in the `Authorization` header. No valid token → `401`, and nothing is touched in the cluster.
 - **No false "Ready".** The status the API reports never contradicts the real cluster state; a still-reconciling instance is never reported as Ready.
 - **No orphans, no duplicates.** A failed or repeated create request leaves exactly one intended instance — or none. Failures surface as a structured error, never a silent partial resource.
+- **Retry-safe create.** Repeating a create (for example after a client-side timeout) returns the existing instance with `200` instead of failing. The `(tenant_id, name)` pair is the idempotency key: only a request for a *different* configuration (replicas or storage size) under a taken name is refused with a `409` that names the differing fields.
 - **Tenant isolation & attribution.** Each tenant's instances live in a tenant-derived Kubernetes namespace (created on first use); every instance is tagged with its `tenant_id` and lists are tenant-filterable.
 - **Errors mapped, never leaked.** Raw Kubernetes API-server / operator errors are mapped to a single structured error contract, never passed through raw.
 
@@ -114,7 +115,9 @@ make stop      # stop and remove the container
 curl -X POST http://localhost:18800/instances \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
-  -d '{"name": "demo", "tenant_id": "acme", "spec": {"storage": "1Gi"}}'
+  -d '{"name": "demo", "tenant_id": "acme", "spec": {"storage_size": "1Gi"}}'
+
+# Send the same request again: 200 with the same instance, still exactly one in the cluster
 
 # Watch it reconcile Pending -> Ready
 curl http://localhost:18800/instances/acme/demo -H "Authorization: Bearer <token>"

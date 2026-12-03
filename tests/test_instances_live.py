@@ -240,6 +240,53 @@ def _get_status(client: TestClient) -> str:
     return response.json()["status"]
 
 
+# A separate instance for the retry test, so it never collides with the
+# round-trip test above and does not need to wait for Ready.
+_RETRY_INSTANCE_NAME = "retry-live"
+
+
+def test_repeated_create_is_safe_against_a_real_operator(configured_token: str) -> None:
+    """Repeat a create against the real operator: 201, then 200, then 409 on a clash.
+
+    Proves on a live cluster what the cluster-free tests can only assume: the
+    resource the operator stores keeps the fields we compare (tenant label,
+    replicas, storage size) exactly as sent, so an identical retry is recognised
+    as the same instance and answered with 200, and exactly one resource exists
+    afterwards. A request for a different storage size under the same name is
+    refused with a structured 409. (A different replica count is not used for the
+    clash: the operator's admission webhook rejects more than one replica on a
+    standalone instance before the name check is reached.)
+    """
+    client = TestClient(app)
+    namespace = namespace_for_tenant(_TENANT_ID)
+    k8s = MariaDBClient()
+    _delete_ignoring_missing(k8s, namespace, _RETRY_INSTANCE_NAME)
+    request = {"name": _RETRY_INSTANCE_NAME, "tenant_id": _TENANT_ID}
+
+    try:
+        first = client.post("/instances", headers=_AUTH_HEADER, json=request)
+        assert first.status_code == 201, first.text
+
+        retry = client.post("/instances", headers=_AUTH_HEADER, json=request)
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["id"] == first.json()["id"]
+
+        clash = client.post(
+            "/instances",
+            headers=_AUTH_HEADER,
+            json={**request, "spec": {"storage_size": "2Gi"}},
+        )
+        assert clash.status_code == 409, clash.text
+        assert clash.json()["code"] == "conflict"
+
+        # Exactly one resource with this name exists in the tenant namespace.
+        listed = client.get("/instances", headers=_AUTH_HEADER, params={"tenant_id": _TENANT_ID})
+        names = [item["name"] for item in listed.json()["instances"]]
+        assert names.count(_RETRY_INSTANCE_NAME) == 1
+    finally:
+        _delete_ignoring_missing(k8s, namespace, _RETRY_INSTANCE_NAME)
+
+
 def _delete_ignoring_missing(k8s: MariaDBClient, namespace: str, name: str) -> None:
     """Delete a MariaDB resource, treating "already gone" (404) as success."""
     try:
