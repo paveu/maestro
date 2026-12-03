@@ -198,22 +198,22 @@ Behaviour change for callers: an identical retry now returns `200` instead of `4
 
 #### Automated
 
-- [x] 1.1 Unit tests pass: `make test` — 1ede4cf
-- [x] 1.2 Linting passes: `make lint` — 1ede4cf
-- [x] 1.3 Every `create_instance` path (created, identical, different, vanished, other error) has a dedicated test — 1ede4cf
+- [x] 1.1 Unit tests pass: `make test` — e1c2d09
+- [x] 1.2 Linting passes: `make lint` — e1c2d09
+- [x] 1.3 Every `create_instance` path (created, identical, different, vanished, other error) has a dedicated test — e1c2d09
 
 #### Manual
 
-- [x] 1.4 Read `matches_request` and confirm it compares only API-set fields and cannot raise on malformed input — 1ede4cf
+- [x] 1.4 Read `matches_request` and confirm it compares only API-set fields and cannot raise on malformed input — e1c2d09
 - [ ] 1.5 With a cluster: confirm the live CR keeps `spec.storage.size` exactly as sent (no false mismatch from operator defaulting)
 
 ### Phase 2: Route contract, API tests, live proof and docs
 
 #### Automated
 
-- [x] 2.1 All tests pass: `make test` (live test skips without a cluster) — 03d3ab5
-- [x] 2.2 Linting passes: `make lint` — 03d3ab5
-- [x] 2.3 `/openapi.json` lists both `200` and `201` for `POST /instances` — 03d3ab5
+- [x] 2.1 All tests pass: `make test` (live test skips without a cluster) — 4d6f257
+- [x] 2.2 Linting passes: `make lint` — 4d6f257
+- [x] 2.3 `/openapi.json` lists both `200` and `201` for `POST /instances` — 4d6f257
 
 #### Manual
 
