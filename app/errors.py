@@ -16,7 +16,10 @@ Two invariants matter most:
 - **The shape is declared once.** :class:`ErrorResponse` is the only definition
   of the body, so it also shows up in the generated OpenAPI schema.
 
-The four handlers here are wired onto the app by :func:`register_exception_handlers`.
+A missing or broken cluster configuration is reported as ``503 cluster_unavailable``:
+the API itself is fine, but the cluster it depends on cannot be reached.
+
+The five handlers here are wired onto the app by :func:`register_exception_handlers`.
 """
 
 import logging
@@ -25,6 +28,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from kubernetes.client.rest import ApiException
+from kubernetes.config.config_exception import ConfigException
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
@@ -56,6 +60,7 @@ _STATUS_TO_CODE: dict[int, str] = {
     422: "validation_error",
     500: "internal_error",
     502: "upstream_error",
+    503: "cluster_unavailable",
 }
 
 # Used when a status has no entry in the map above, so we always return *some*
@@ -166,6 +171,23 @@ async def handle_operator_error(request: object, exc: ApiException) -> JSONRespo
     )
 
 
+async def handle_cluster_config_error(request: object, exc: ConfigException) -> JSONResponse:
+    """Report a missing or broken cluster configuration as an unavailable dependency.
+
+    This happens when the service has no way to reach a Kubernetes cluster: it is
+    not running inside one and no usable kubeconfig file is available. That is
+    not a bug in the request or in our code, so it is a 503 ("service
+    unavailable") rather than a 500. The loader's own message can contain file
+    paths and cluster details, so it is only logged, never returned.
+    """
+    logger.error("Kubernetes cluster configuration could not be loaded: %s", exc)
+    return error_response(
+        status_code=503,
+        code=code_for_status(503),
+        message="The Kubernetes cluster is not configured or not reachable.",
+    )
+
+
 async def handle_unexpected_error(request: object, exc: Exception) -> JSONResponse:
     """Catch anything not handled above and return a generic 500.
 
@@ -194,7 +216,7 @@ ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    """Wire all four error handlers onto the FastAPI app.
+    """Wire all five error handlers onto the FastAPI app.
 
     The HTTP-error handler is registered against Starlette's ``HTTPException``,
     the base class the router itself raises for unknown paths (404) and wrong
@@ -207,4 +229,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RequestValidationError, handle_validation_error)
     app.add_exception_handler(HTTPException, handle_http_exception)
     app.add_exception_handler(ApiException, handle_operator_error)
+    app.add_exception_handler(ConfigException, handle_cluster_config_error)
     app.add_exception_handler(Exception, handle_unexpected_error)

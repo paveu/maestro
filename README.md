@@ -27,7 +27,7 @@ A trusted internal caller (a platform's service panel) drives the full instance 
 - **No orphans, no duplicates.** A failed or repeated create request leaves exactly one intended instance — or none. Failures surface as a structured error, never a silent partial resource.
 - **Retry-safe create.** Repeating a create (for example after a client-side timeout) returns the existing instance with `200` instead of failing. The `(tenant_id, name)` pair is the idempotency key: only a request for a *different* configuration (replicas or storage size, or a same-named resource this API did not create) under a taken name is refused with a `409` that names the differing fields. An instance that is still being deleted is also a `409`: retry once it is gone.
 - **Tenant isolation & attribution.** Each tenant's instances live in a tenant-derived Kubernetes namespace (created on first use); every instance is tagged with its `tenant_id` and lists are tenant-filterable.
-- **Errors mapped, never leaked.** Raw Kubernetes API-server / operator errors are mapped to a single structured error contract, never passed through raw.
+- **Errors mapped, never leaked.** Raw Kubernetes API-server / operator errors are mapped to a single structured error contract, never passed through raw. Invalid input is always a `422`, even when no cluster is configured; a missing or broken cluster configuration is a `503` with code `cluster_unavailable`.
 
 ---
 

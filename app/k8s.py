@@ -68,15 +68,45 @@ class MariaDBClient:
     """
 
     def __init__(self) -> None:
-        load_cluster_config()
-        # Handle for the operator's custom resources (the ``MariaDB`` kind).
-        self._api = client.CustomObjectsApi()
-        # Handle for core Kubernetes objects — used here to create the per-tenant
-        # namespace before a ``MariaDB`` resource is placed inside it.
-        self._core_api = client.CoreV1Api()
+        # Building the client does no I/O and cannot fail: the cluster
+        # configuration is only loaded the first time a method actually needs
+        # the cluster. This matters because the web framework builds the client
+        # before it reports problems with the request itself, so an invalid
+        # request is answered as invalid even when no cluster is configured.
+        self._custom_objects: client.CustomObjectsApi | None = None
+        self._core: client.CoreV1Api | None = None
         # Upper bound (seconds) on each call to the API server, so a hung server
         # can't block a request thread forever.
         self._request_timeout = get_settings().kube_request_timeout_seconds
+
+    def _connect(self) -> None:
+        """Load the cluster configuration and create the API handles, once.
+
+        The handles must be created *after* the configuration is loaded, because
+        each one captures the configuration that is current when it is built. If
+        loading fails, a ``ConfigException`` propagates and nothing is cached, so
+        the next call tries again.
+        """
+        if self._custom_objects is not None:
+            return
+        load_cluster_config()
+        # Handle for core Kubernetes objects: used here to create the per-tenant
+        # namespace before a ``MariaDB`` resource is placed inside it.
+        self._core = client.CoreV1Api()
+        # Handle for the operator's custom resources (the ``MariaDB`` kind).
+        self._custom_objects = client.CustomObjectsApi()
+
+    @property
+    def _api(self) -> client.CustomObjectsApi:
+        """The custom-resources API handle, connecting on first use."""
+        self._connect()
+        return self._custom_objects
+
+    @property
+    def _core_api(self) -> client.CoreV1Api:
+        """The core-objects API handle, connecting on first use."""
+        self._connect()
+        return self._core
 
     def ensure_namespace(self, name: str) -> None:
         """Make sure a namespace exists, creating it if it does not.

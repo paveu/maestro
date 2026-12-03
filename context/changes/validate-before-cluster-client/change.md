@@ -1,7 +1,7 @@
 ---
 change_id: validate-before-cluster-client
 title: Return 422 for an invalid body even when the cluster client cannot be built
-status: new
+status: implementing
 created: 2026-12-03
 updated: 2026-12-03
 archived_at: null

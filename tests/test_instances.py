@@ -716,3 +716,72 @@ def test_update_spec_rejects_out_of_range_replicas() -> None:
     """The same 1–5 replicas bound as on create is enforced on update."""
     with pytest.raises(ValidationError):
         UpdateInstanceRequest(spec={"replicas": 6})
+
+
+# --- lazy cluster connection ---------------------------------------------------
+
+
+def test_client_construction_does_not_load_cluster_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Building a client touches nothing; the first call connects once and is reused."""
+    from app import k8s
+
+    loads: list[int] = []
+    custom_api = object()
+    monkeypatch.setattr(k8s, "load_cluster_config", lambda: loads.append(1))
+    monkeypatch.setattr(k8s.client, "CustomObjectsApi", lambda: custom_api)
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: object())
+
+    mariadb_client = k8s.MariaDBClient()
+    assert loads == []
+
+    assert mariadb_client._api is custom_api
+    assert mariadb_client._api is custom_api
+    assert loads == [1]
+
+
+def test_failed_connection_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If loading the configuration fails, the next call tries again."""
+    from kubernetes.config.config_exception import ConfigException
+
+    from app import k8s
+
+    attempts: list[int] = []
+
+    def flaky_loader() -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise ConfigException("not yet")
+
+    monkeypatch.setattr(k8s, "load_cluster_config", flaky_loader)
+    monkeypatch.setattr(k8s.client, "CustomObjectsApi", lambda: object())
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: object())
+    mariadb_client = k8s.MariaDBClient()
+
+    with pytest.raises(ConfigException):
+        mariadb_client._api
+    assert mariadb_client._api is not None
+    assert len(attempts) == 2
+
+
+def test_real_loader_with_missing_kubeconfig_raises_config_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no in-cluster environment and a missing kubeconfig, loading fails cleanly.
+
+    This pins down the exception type the 503 mapping relies on.
+    """
+    from kubernetes.config.config_exception import ConfigException
+
+    from app import k8s
+    from app.config import get_settings
+
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setenv("MARIADB_API_KUBECONFIG", "/nonexistent/kubeconfig")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ConfigException):
+            k8s.load_cluster_config()
+    finally:
+        get_settings.cache_clear()

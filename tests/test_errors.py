@@ -236,3 +236,72 @@ def test_map_operator_status_handles_missing_and_odd_statuses() -> None:
     assert map_operator_status("weird") == 502
     assert map_operator_status(500) == 502
     assert map_operator_status(404) == 404
+
+
+# --- cluster configuration missing --------------------------------------------
+
+
+@pytest.fixture
+def no_cluster_config(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Make loading the cluster configuration fail, with the real client in place.
+
+    No ``get_client`` override is installed, so the routes build a real
+    ``MariaDBClient``. Its configuration loader is replaced with one that raises
+    ``ConfigException`` (what happens on a machine with no cluster), and counts
+    its calls so a test can prove the cluster was never consulted.
+    """
+    from kubernetes.config.config_exception import ConfigException
+
+    from app import k8s
+
+    calls: list[int] = []
+
+    def failing_loader() -> None:
+        calls.append(1)
+        raise ConfigException("kubeconfig at /secret/path/config is missing")
+
+    monkeypatch.setattr(k8s, "load_cluster_config", failing_loader)
+    app.dependency_overrides.pop(get_client, None)
+    return calls
+
+
+def test_invalid_body_is_422_even_without_cluster_config(
+    configured_token: str, no_cluster_config: list[int]
+) -> None:
+    """Request validation wins over the cluster: a bad body is always a 422."""
+    response = client.post(
+        "/instances",
+        headers=AUTH_HEADER,
+        json={"name": "db1", "tenant_id": "acme", "spec": {"replicas": 0}},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "validation_error"
+    assert no_cluster_config == []
+
+
+def test_valid_request_without_cluster_config_is_503_cluster_unavailable(
+    configured_token: str, no_cluster_config: list[int]
+) -> None:
+    """A valid request with no usable cluster configuration is a structured 503.
+
+    The loader's own message (which can contain file paths) must not leak.
+    """
+    response = client.get(PROTECTED_PATH, headers=AUTH_HEADER)
+
+    assert response.status_code == 503
+    payload = response.json()
+    _assert_is_error_body(payload)
+    assert payload["code"] == "cluster_unavailable"
+    assert "/secret/path" not in response.text
+    assert no_cluster_config == [1]
+
+
+def test_missing_token_is_401_before_cluster_config_is_touched(
+    configured_token: str, no_cluster_config: list[int]
+) -> None:
+    """Auth still answers first: no token is a 401 and the cluster is never consulted."""
+    response = client.get(PROTECTED_PATH)
+
+    assert response.status_code == 401
+    assert no_cluster_config == []
