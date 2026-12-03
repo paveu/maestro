@@ -1,5 +1,10 @@
-# Claude Code / agent tooling
-.claude/
+# Claude Code / agent tooling: only the shared settings and the core skills are tracked.
+.claude/*
+!.claude/settings.json
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/README.md
+!.claude/skills/core-*/
 context/
 AGENTS.md
 
