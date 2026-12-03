@@ -5,8 +5,10 @@
 .claude/skills/*
 !.claude/skills/README.md
 !.claude/skills/core-*/
-context/
-AGENTS.md
+
+# Local-only planning notes (not shared)
+context/demo/
+context/foundation/shape-notes.md
 
 # IDE
 .idea/
