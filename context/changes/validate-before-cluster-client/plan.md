@@ -133,11 +133,11 @@ New error code `cluster_unavailable` (503) for callers; previously the same situ
 
 #### Automated
 
-- [x] 1.1 All tests pass on a machine without a cluster: `make test` (no failures; live tests skip)
-- [x] 1.2 Linting passes: `make lint`
-- [x] 1.3 The forced-config-failure tests cover 422 (invalid body), 503 (valid request) and 401 (no token) without a `get_client` override
+- [x] 1.1 All tests pass on a machine without a cluster: `make test` (no failures; live tests skip) — 4883925
+- [x] 1.2 Linting passes: `make lint` — 4883925
+- [x] 1.3 The forced-config-failure tests cover 422 (invalid body), 503 (valid request) and 401 (no token) without a `get_client` override — 4883925
 
 #### Manual
 
-- [x] 1.4 With no kubeconfig: `uv run uvicorn app.main:app` then `curl` an invalid POST body -> 422, a valid GET -> 503 `cluster_unavailable`
+- [x] 1.4 With no kubeconfig: `uv run uvicorn app.main:app` then `curl` an invalid POST body -> 422, a valid GET -> 503 `cluster_unavailable` — 4883925
 - [ ] 1.5 With a cluster: the normal create/get flow still works (`make start`, README curl flow)
